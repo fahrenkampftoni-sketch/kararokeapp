@@ -15,6 +15,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 
 /**
  * Vordergrund-Dienst: hält das Mikrofon aktiv, auch wenn im Vordergrund eine andere App
@@ -62,8 +63,9 @@ class AudioService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "Audio aktiv", NotificationManager.IMPORTANCE_LOW)
             )
-            startForeground(
-                NOTIFICATION_ID, buildNotification(),
+            // ServiceCompat übergibt den Dienst-Typ nur ab Android 10, darunter wird er ignoriert
+            ServiceCompat.startForeground(
+                this, NOTIFICATION_ID, buildNotification(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             )
         } catch (e: Exception) {
@@ -77,7 +79,8 @@ class AudioService : Service() {
         val rc = NativeEngine.start(
             intent.getIntExtra(EXTRA_IN, 0),
             intent.getIntExtra(EXTRA_OUT, 0),
-            intent.getIntExtra(EXTRA_CH, 2)
+            intent.getIntExtra(EXTRA_CH, 2),
+            android.os.Build.VERSION.SDK_INT
         )
         if (rc == 0) {
             EngineState.info = NativeEngine.info()

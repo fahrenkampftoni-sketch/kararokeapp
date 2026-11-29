@@ -296,7 +296,7 @@ private fun App() {
                                     )
                                 )
                             } catch (e: Exception) {
-                                EngineState.message = "Bitte in den Android-Einstellungen „Über anderen Apps einblenden“ erlauben."
+                                EngineState.message = "Dieses Gerät hat keine Einstellung „Über anderen Apps einblenden“. Freischalten per ADB: adb shell appops set de.essound.goldkehle SYSTEM_ALERT_WINDOW allow"
                             }
                         }
                         AudioService.instance?.updateOverlay()

@@ -103,7 +103,7 @@ int fail(Engine& e, const char* what, aaudio_result_t r) {
     return -1;
 }
 
-int startLocked(Engine& e, int inDevice, int outDevice, int inChannels) {
+int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk) {
     stopLocked(e);
     e.disconnected.store(false);
     aaudio_result_t r;
@@ -131,21 +131,28 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels) {
     AAudioStream_setBufferSizeInFrames(e.out, outBurst * 2);
 
     // ---- Eingang (gleiche Abtastrate wie der Ausgang) ----
-    b = nullptr;
-    r = AAudio_createStreamBuilder(&b);
-    if (r != AAUDIO_OK) return fail(e, "Builder", r);
-    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
-    AAudioStreamBuilder_setSampleRate(b, sr);
-    AAudioStreamBuilder_setChannelCount(b, inChannels >= 2 ? 2 : 1);
-    // Ohne Echo-Unterdrückung/AGC des Systems, auf geringe Latenz optimiert
-    AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
-    if (inDevice > 0) AAudioStreamBuilder_setDeviceId(b, inDevice);
-    AAudioStreamBuilder_setErrorCallback(b, onError, &e);
-    r = AAudioStreamBuilder_openStream(b, &e.in);
-    AAudioStreamBuilder_delete(b);
+    // Android 10+: VOICE_PERFORMANCE (ohne Echo-Unterdrückung/AGC, geringe Latenz).
+    // Android 9: VOICE_RECOGNITION (ebenfalls ohne AGC). Klappt das nicht: ohne Preset.
+    const int presets[2] = {sdk >= 29 ? AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE
+                                      : AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, 0};
+    r = AAUDIO_ERROR_INTERNAL;
+    for (int attempt = 0; attempt < 2 && r != AAUDIO_OK; attempt++) {
+        b = nullptr;
+        r = AAudio_createStreamBuilder(&b);
+        if (r != AAUDIO_OK) return fail(e, "Builder", r);
+        AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+        AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+        AAudioStreamBuilder_setSampleRate(b, sr);
+        AAudioStreamBuilder_setChannelCount(b, inChannels >= 2 ? 2 : 1);
+        if (presets[attempt] != 0) AAudioStreamBuilder_setInputPreset(b, presets[attempt]);
+        if (inDevice > 0) AAudioStreamBuilder_setDeviceId(b, inDevice);
+        AAudioStreamBuilder_setErrorCallback(b, onError, &e);
+        r = AAudioStreamBuilder_openStream(b, &e.in);
+        AAudioStreamBuilder_delete(b);
+        if (r != AAUDIO_OK) { LOGE("Eingang (Versuch %d): %s", attempt + 1, AAudio_convertResultToText(r)); e.in = nullptr; }
+    }
     if (r != AAUDIO_OK) return fail(e, "Eingang", r);
     if (AAudioStream_getFormat(e.in) != AAUDIO_FORMAT_PCM_FLOAT ||
         AAudioStream_getFormat(e.out) != AAUDIO_FORMAT_PCM_FLOAT)
@@ -177,9 +184,9 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels) {
 extern "C" {
 
 JNIEXPORT jint JNICALL
-Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh) {
+Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh, jint sdk) {
     std::lock_guard<std::mutex> g(gEngine.lock);
-    return startLocked(gEngine, inDev, outDev, inCh);
+    return startLocked(gEngine, inDev, outDev, inCh, sdk);
 }
 
 JNIEXPORT void JNICALL

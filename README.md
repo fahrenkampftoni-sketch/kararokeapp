@@ -26,7 +26,10 @@ Debug-Schlüssel signiert – vor dem Installieren einer neueren Version die alt
 
 **Kommandozeile:** `./gradlew assembleRelease` → `app/build/outputs/apk/release/`
 
-Voraussetzung: Android 10 oder neuer.
+Voraussetzung: Android 9 oder neuer. Läuft auch auf Mediaplayern / Android-TV-Boxen
+(erscheint dort im TV-Launcher). Fehlt auf so einem Gerät die Einstellung „Über anderen Apps
+einblenden“, lässt sich das Overlay per ADB freischalten:
+`adb shell appops set de.essound.goldkehle SYSTEM_ALERT_WINDOW allow`
 
 ## Aufbau
 - `app/src/main/cpp/dsp.h` – komplette Effektkette (plattformunabhängig)

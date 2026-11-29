@@ -12,7 +12,7 @@ object NativeEngine {
         System.loadLibrary("goldkehle")
     }
 
-    external fun start(inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int): Int
+    external fun start(inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int, sdkInt: Int): Int
     external fun stop()
     external fun setParam(id: Int, value: Float)
     external fun readMeters(out: FloatArray)
