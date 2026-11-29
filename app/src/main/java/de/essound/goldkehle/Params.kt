@@ -17,6 +17,7 @@ object NativeEngine {
     external fun setParam(id: Int, value: Float)
     external fun readMeters(out: FloatArray)
     external fun readPitch(): Float
+    external fun inputState(): Int
     external fun isDisconnected(): Boolean
     external fun info(): String
 }

@@ -32,6 +32,9 @@ struct Engine {
     int64_t maxBacklog = 2048;
     std::atomic<bool> disconnected{false};
     std::atomic<bool> running{false};
+    std::atomic<bool> inputError{false};       // Fehler-Callback des Eingangs
+    std::atomic<int64_t> stallFrames{0};       // Frames ohne echtes Eingangssignal am Stück
+    int sampleRate = 48000;
     std::string info = "gestoppt";
 };
 
@@ -56,6 +59,12 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
         int n = std::min(numFrames - done, kChunk);
         int got = AAudioStream_read(e->in, buf, n, 0);
         if (got < 0) got = 0;
+        // Ein echtes Interface rauscht immer minimal: exakt 0.0 über längere Zeit heißt,
+        // dass der Eingang hängt oder vom System stummgeschaltet wurde.
+        bool live = false;
+        for (int i = 0, m = got * inCh; i < m; i++) if (buf[i] != 0.0f) { live = true; break; }
+        if (live) e->stallFrames.store(0, std::memory_order_relaxed);
+        else e->stallFrames.fetch_add(n, std::memory_order_relaxed);
         if (got < n) memset(buf + got * inCh, 0, sizeof(float) * (size_t)(n - got) * (size_t)inCh);
         e->proc.process(buf, inCh, out + done * outCh, outCh, n);
         done += n;
@@ -76,9 +85,15 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
-void onError(AAudioStream*, void* user, aaudio_result_t error) {
-    LOGE("Stream-Fehler: %s", AAudio_convertResultToText(error));
-    static_cast<Engine*>(user)->disconnected.store(true);
+void onError(AAudioStream* stream, void* user, aaudio_result_t error) {
+    auto* e = static_cast<Engine*>(user);
+    if (stream == e->out) {
+        LOGE("Ausgang-Fehler: %s", AAudio_convertResultToText(error));
+        e->disconnected.store(true);
+    } else {
+        LOGE("Eingang-Fehler: %s", AAudio_convertResultToText(error));
+        e->inputError.store(true);
+    }
 }
 
 void closeStream(AAudioStream*& s) {
@@ -106,6 +121,8 @@ int fail(Engine& e, const char* what, aaudio_result_t r) {
 int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk) {
     stopLocked(e);
     e.disconnected.store(false);
+    e.inputError.store(false);
+    e.stallFrames.store(0);
     aaudio_result_t r;
 
     // ---- Ausgang ----
@@ -163,6 +180,7 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk)
     e.buf.assign((size_t)kChunk * (size_t)std::max(e.inCh, 1), 0.0f);
     e.maxBacklog = std::max<int64_t>(sr / 50, 4LL * std::max(inBurst, outBurst));
     e.drain = 20;
+    e.sampleRate = sr;
     e.proc.prepare((float)sr);
 
     r = AAudioStream_requestStart(e.in);
@@ -216,6 +234,15 @@ JNIEXPORT jfloat JNICALL
 Java_de_essound_goldkehle_NativeEngine_readPitch(JNIEnv*, jobject) {
     if (!gEngine.running.load()) return 0.0f;
     return gEngine.proc.readPitch();
+}
+
+// 0 = Eingang ok, 1 = seit über 2 s kein Signal (hängt/stummgeschaltet), 2 = Eingang-Fehler
+JNIEXPORT jint JNICALL
+Java_de_essound_goldkehle_NativeEngine_inputState(JNIEnv*, jobject) {
+    if (!gEngine.running.load()) return 0;
+    if (gEngine.inputError.load()) return 2;
+    if (gEngine.stallFrames.load() > 2LL * gEngine.sampleRate) return 1;
+    return 0;
 }
 
 JNIEXPORT jboolean JNICALL

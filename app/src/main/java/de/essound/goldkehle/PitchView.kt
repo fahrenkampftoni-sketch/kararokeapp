@@ -183,14 +183,14 @@ class PitchView(context: Context, private val overlay: Boolean) : View(context) 
 
         canvas.save()
         canvas.clipRect(gl, gt, gr, gb)
-        paint.strokeWidth = 2.5f * dp
+        paint.strokeWidth = 1.5f * dp
+        paint.color = LINE_COLOR
         paint.strokeCap = Paint.Cap.ROUND
         val step = (gr - gl) / (historySize - 1)
         for (i in 1 until historySize) {
             val a = history[(head + i - 1) % historySize]
             val b = history[(head + i) % historySize]
             if (b.isNaN()) continue
-            paint.color = centsColor((b - b.roundToInt()) * 100f)
             val x = gl + i * step
             if (!a.isNaN() && abs(a - b) < 1.5f) canvas.drawLine(x - step, yOf(a), x, yOf(b), paint)
             else canvas.drawPoint(x, yOf(b), paint)
@@ -237,6 +237,7 @@ class PitchView(context: Context, private val overlay: Boolean) : View(context) 
     }
 
     companion object {
+        private const val LINE_COLOR = 0xFFFFB74D.toInt()
         private val NAMES_INT = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
         private val NAMES_DE = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H")
     }

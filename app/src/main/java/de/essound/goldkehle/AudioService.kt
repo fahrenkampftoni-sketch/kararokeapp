@@ -41,14 +41,55 @@ class AudioService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
 
+    // Startparameter für automatische Neustarts
+    private var startIn = 0
+    private var startOut = 0
+    private var startCh = 2
+    private var restarts = 0          // Neustarts in Folge
+    private var totalRestarts = 0
+    private var lastRestart = 0L
+
+    /**
+     * Überwacht Ein- und Ausgang. Hängt der Eingang (kein Signal mehr, Fehler) oder fällt der
+     * Ausgang weg, wird die Engine automatisch neu gestartet. Nach 5 erfolglosen Versuchen in
+     * Folge wird aufgegeben.
+     */
     private val watchdog = object : Runnable {
         override fun run() {
-            if (NativeEngine.isDisconnected()) {
-                EngineState.message = "Audiogerät wurde getrennt – Audio gestoppt."
-                stopSelf()
-            } else {
-                handler.postDelayed(this, 1000)
+            val now = android.os.SystemClock.elapsedRealtime()
+            val outLost = NativeEngine.isDisconnected()
+            val inState = NativeEngine.inputState()
+            if (outLost || inState != 0) {
+                val reason = when {
+                    outLost -> "Ausgang getrennt"
+                    inState == 2 -> "Eingang-Fehler"
+                    else -> "kein Eingangssignal"
+                }
+                restarts++
+                if (restarts > 5) {
+                    EngineState.message = "Audio gestoppt: $reason – auch nach 5 Neustarts. " +
+                        "Interface ab- und wieder anstecken, dann erneut starten."
+                    stopSelf()
+                    return
+                }
+                var rc = NativeEngine.start(startIn, startOut, startCh, android.os.Build.VERSION.SDK_INT)
+                if (rc != 0) {
+                    // Gerät hat nach dem Wiederanstecken evtl. eine neue ID: Systemstandard versuchen
+                    rc = NativeEngine.start(0, 0, startCh, android.os.Build.VERSION.SDK_INT)
+                }
+                if (rc != 0) {
+                    EngineState.message = "Audio gestoppt: $reason, Neustart fehlgeschlagen (${NativeEngine.info()})"
+                    stopSelf()
+                    return
+                }
+                totalRestarts++
+                lastRestart = now
+                EngineState.info = NativeEngine.info()
+                EngineState.message = "Audio automatisch neu gestartet ($reason) – bisher ${totalRestarts}×"
+            } else if (restarts > 0 && now - lastRestart > 30_000) {
+                restarts = 0                 // 30 s stabil: Zähler zurücksetzen
             }
+            handler.postDelayed(this, 1000)
         }
     }
 
@@ -76,12 +117,12 @@ class AudioService : Service() {
 
         MicSettings.load(this)
         handler.removeCallbacks(watchdog)
-        val rc = NativeEngine.start(
-            intent.getIntExtra(EXTRA_IN, 0),
-            intent.getIntExtra(EXTRA_OUT, 0),
-            intent.getIntExtra(EXTRA_CH, 2),
-            android.os.Build.VERSION.SDK_INT
-        )
+        startIn = intent.getIntExtra(EXTRA_IN, 0)
+        startOut = intent.getIntExtra(EXTRA_OUT, 0)
+        startCh = intent.getIntExtra(EXTRA_CH, 2)
+        restarts = 0
+        totalRestarts = 0
+        val rc = NativeEngine.start(startIn, startOut, startCh, android.os.Build.VERSION.SDK_INT)
         if (rc == 0) {
             EngineState.info = NativeEngine.info()
             EngineState.message = null
