@@ -22,8 +22,9 @@ verbinden, „Run". Beim ersten Mal lädt Android Studio NDK und CMake nach.
 
 **Variante B – ohne Android Studio (GitHub):** Projekt in ein GitHub-Repository (Branch `main`) hochladen.
 Der Workflow `.github/workflows/build.yml` baut die APK automatisch; sie liegt danach unter
-*Actions → letzter Lauf → Artifacts → Goldkehle-apk*. Die APK ist jedes Mal mit einem neuen
-Debug-Schlüssel signiert – vor dem Installieren einer neueren Version die alte deinstallieren.
+*Actions → letzter Lauf → Artifacts → Goldkehle-apk*. Alle Builds sind mit demselben Schlüssel
+(`app/goldkehle.jks`) signiert: Updates mit `adb install -r app-release.apk` über die alte Version
+installieren, Einstellungen und Overlay-Erlaubnis bleiben erhalten.
 
 **Kommandozeile:** `./gradlew assembleRelease` → `app/build/outputs/apk/release/`
 

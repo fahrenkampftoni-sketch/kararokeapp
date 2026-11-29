@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -42,6 +43,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -191,6 +194,8 @@ private fun hasMicPermission(ctx: Context): Boolean =
 
 // ---------------------------------------------------------------- Oberfläche
 
+private val tabs = listOf("Mikrofone", "Effekte", "Tonhöhe", "Einstellungen")
+
 @Composable
 private fun App() {
     val ctx = LocalContext.current
@@ -200,6 +205,7 @@ private fun App() {
     // -1 = noch nichts gewählt (automatische Vorauswahl), 0 = Systemstandard
     var inSel by rememberSaveable { mutableStateOf(-1) }
     var outSel by rememberSaveable { mutableStateOf(-1) }
+    var tab by rememberSaveable { mutableStateOf(0) }
     val inId = effectiveInput(inputs, inSel)
     val outId = effectiveOutput(outputs, outSel)
     val devChannels = inputs.firstOrNull { it.id == inId }?.channels ?: 2
@@ -208,30 +214,34 @@ private fun App() {
 
     val running = EngineState.running
     val usbDirect = MicSettings.usbDirect
-    val start: () -> Unit = {
-        if (usbDirect) {
+
+    /** (Neu-)Start mit der aktuellen Auswahl; bei USB direkt vorher die USB-Berechtigung holen */
+    fun startNow(inputId: Int = inId, outputId: Int = outId) {
+        if (MicSettings.usbDirect) {
             val dev = UsbDirect.find(ctx)
             if (dev == null) {
                 EngineState.message = "Kein USB-Audiointerface gefunden. Ist es angesteckt?"
-            } else {
-                UsbDirect.requestPermission(ctx, dev) { ok ->
-                    if (ok) startAudio(ctx, AudioService.IN_USB_DIRECT, outId, 8)
-                    else EngineState.message = "Ohne USB-Berechtigung kann der eigene Treiber das Interface nicht nutzen."
-                }
+                return
+            }
+            UsbDirect.requestPermission(ctx, dev) { ok ->
+                if (ok) startAudio(ctx, AudioService.IN_USB_DIRECT, outputId, 8)
+                else EngineState.message = "Ohne USB-Berechtigung kann der eigene Treiber das Interface nicht nutzen."
             }
         } else {
-            startAudio(ctx, inId, outId, inChannels)
+            val ch = (inputs.firstOrNull { it.id == inputId }?.channels ?: 2)
+                .let { if (MicSettings.only2ch) it.coerceAtMost(2) else it }
+            startAudio(ctx, inputId, outputId, ch)
         }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        if (hasMicPermission(ctx)) start()
+        if (hasMicPermission(ctx)) startNow()
         else EngineState.message = "Ohne Mikrofon-Berechtigung kann die App nichts aufnehmen."
     }
 
-    // Pegelanzeigen
+    // Pegel und Laufzeit-Infos
     var meterIn by remember { mutableFloatStateOf(0f) }
     var meterOut by remember { mutableFloatStateOf(0f) }
     var meterGr by remember { mutableFloatStateOf(0f) }
@@ -261,286 +271,353 @@ private fun App() {
             delay(50)
         }
     }
+    val channelCount = when {
+        openChannels > 0 -> openChannels
+        usbDirect -> 4
+        else -> inChannels
+    }
+    fun testTone() {
+        MicSettings.set(P.TEST_TONE, 1f)
+        scope.launch {
+            delay(1500)
+            MicSettings.set(P.TEST_TONE, 0f)
+        }
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .systemBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text("Goldkehle", style = MaterialTheme.typography.headlineSmall)
-
-        // ---- Start/Stopp + Pegel
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        if (running) {
-                            stopAudio(ctx)
-                        } else if (hasMicPermission(ctx)) {
-                            start()
-                        } else {
-                            val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
-                            if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
-                            permissionLauncher.launch(perms.toTypedArray())
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    colors = if (running) ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828), contentColor = Color.White)
-                    else ButtonDefaults.buttonColors()
-                ) {
-                    Text(if (running) "STOPP" else "START", style = MaterialTheme.typography.titleMedium)
-                }
+    Column(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
+        // ---- Kopfzeile: Name, Status, Start/Stopp
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("Goldkehle", style = MaterialTheme.typography.titleLarge, color = Color(0xFFFFB74D))
+            Column(modifier = Modifier.weight(1f)) {
                 val status = EngineState.message ?: if (running) EngineState.info else "Gestoppt"
                 Text(
                     status,
                     style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     color = if (EngineState.message != null) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Meter("Ein", levelFraction(meterIn), levelColor(meterIn))
                 Meter("Aus", levelFraction(meterOut), levelColor(meterOut))
-                Meter("Komp", (-meterGr / 20f), Color(0xFFFFB74D))
             }
-        }
-
-        // ---- Tonhöhe
-        Section("Tonhöhe") {
-            AndroidView(
-                factory = { PitchView(it, false) },
-                update = { it.germanNames = MicSettings.germanNames },
-                modifier = Modifier.fillMaxWidth().height(170.dp)
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Overlay über anderen Apps (z. B. YouTube)", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = MicSettings.overlay,
-                    onCheckedChange = { on ->
-                        MicSettings.overlay = on
-                        if (on && !Settings.canDrawOverlays(ctx)) {
-                            try {
-                                ctx.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:" + ctx.packageName)
-                                    )
-                                )
-                            } catch (e: Exception) {
-                                EngineState.message = "Dieses Gerät hat keine Einstellung „Über anderen Apps einblenden“. Freischalten per ADB: adb shell appops set de.essound.goldkehle SYSTEM_ALERT_WINDOW allow"
-                            }
-                        }
-                        AudioService.instance?.updateOverlay()
-                    }
-                )
-            }
-            Text(
-                "Das Overlay erscheint, sobald Audio läuft. Ziehen = verschieben, antippen = Kurve ein-/ausklappen, × = schließen.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Deutsche Notennamen (H statt B)", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = MicSettings.germanNames,
-                    onCheckedChange = {
-                        MicSettings.germanNames = it
-                        AudioService.instance?.updateOverlay()
-                    }
-                )
-            }
-        }
-
-        // ---- Ein-/Ausgang
-        Section("Ein- / Ausgang") {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("USB-Interface direkt (eigener Treiber)", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "Android gibt das Interface frei – andere Apps wie YouTube spielen dann über die normalen Ausgänge des Geräts.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(checked = usbDirect, onCheckedChange = {
-                    MicSettings.usbDirect = it
-                    MicSettings.save(ctx)
+            Button(
+                onClick = {
                     if (running) {
                         stopAudio(ctx)
-                        if (!it) EngineState.message = "Für die Rückgabe an Android das Interface einmal ab- und wieder anstecken."
+                    } else if (hasMicPermission(ctx)) {
+                        startNow()
+                    } else {
+                        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                        permissionLauncher.launch(perms.toTypedArray())
                     }
-                })
+                },
+                modifier = Modifier.height(48.dp).width(120.dp),
+                colors = if (running) ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828), contentColor = Color.White)
+                else ButtonDefaults.buttonColors()
+            ) {
+                Text(if (running) "STOPP" else "START", style = MaterialTheme.typography.titleMedium)
             }
-            if (usbDirect) {
-                val name = UsbDirect.openName ?: UsbDirect.find(ctx)?.let { UsbDirect.label(it) }
-                Text(
-                    "Eingang: " + (name ?: "kein USB-Audiointerface gefunden"),
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            } else {
-                DevicePicker("Eingang (Mikrofon)", inputs, inId) {
-                    inSel = it
-                    if (running) startAudio(ctx, it, outId, (inputs.firstOrNull { d -> d.id == it }?.channels ?: 2).let { c -> if (MicSettings.only2ch) c.coerceAtMost(2) else c })
-                }
+        }
+
+        TabRow(selectedTabIndex = tab) {
+            tabs.forEachIndexed { i, t ->
+                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
             }
-            DevicePicker("Ausgang", outputs, outId) {
-                outSel = it
-                if (running) {
-                    if (usbDirect) startAudio(ctx, AudioService.IN_USB_DIRECT, it, 8)
-                    else startAudio(ctx, inId, it, inChannels)
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val inName = if (actualIn == AudioService.IN_USB_DIRECT) "USB direkt" else inputs.firstOrNull { it.id == actualIn }?.label
-                val outName = outputs.firstOrNull { it.id == actualOut }?.label
-                Text(
-                    if (running) "Läuft: ${inName ?: "?"}  →  ${outName ?: "Gerät #$actualOut"}"
-                    else "Ausgang mit Testton prüfen (vorher START)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (running && outId > 0 && actualOut > 0 && actualOut != outId) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(
-                    enabled = running && MicSettings[P.TEST_TONE] < 0.5f,
-                    onClick = {
-                        MicSettings.set(P.TEST_TONE, 1f)
-                        scope.launch {
-                            delay(1500)
-                            MicSettings.set(P.TEST_TONE, 0f)
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val wide = maxWidth > 700.dp
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                when (tab) {
+                    // ================================================= Mikrofone
+                    0 -> {
+                        Section("Eingänge des Interface") {
+                            if (!running) {
+                                Hint("START drücken – dann zeigen die Balken, auf welchem Eingang Signal ankommt.")
+                            }
+                            for (c in 0 until channelCount.coerceIn(1, 8)) {
+                                Meter("In ${c + 1}", levelFraction(chMeters[c]), levelColor(chMeters[c]))
+                            }
+                        }
+                        Columns(wide) {
+                            MicStrip("Mikrofon 1", P.SRC1, P.GAIN1, channelCount, chMeters)
+                        }.and {
+                            MicStrip("Mikrofon 2", P.SRC2, P.GAIN2, channelCount, chMeters)
+                        }
+                        Section("Gesamt") {
+                            ParamSlider("Master-Lautstärke", P.MASTER, "dB", 1)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Stumm", modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = MicSettings[P.MUTE] > 0.5f,
+                                    onCheckedChange = { MicSettings.set(P.MUTE, if (it) 1f else 0f) }
+                                )
+                            }
+                            Meter("Ein", levelFraction(meterIn), levelColor(meterIn))
+                            Meter("Komp", (-meterGr / 20f), Color(0xFFFFB74D))
                         }
                     }
-                ) { Text("Testton") }
-            }
-            if (running && outId > 0 && actualOut > 0 && actualOut != outId) {
-                Text(
-                    "Android hat den gewählten Ausgang nicht übernommen und spielt woanders ab.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-            if (outDev?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                Text(
-                    "Achtung: Über den Gerätelautsprecher kann es pfeifen (Rückkopplung), wenn das Mikrofon nah am Gerät ist.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            if (outDev?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
-                Text(
-                    "Hinweis: Bluetooth verzögert den Ton deutlich (oft über 100 ms) – zum Mitsingen besser Kabel verwenden.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // ---- Eingänge des Interface den Mikrofonen zuordnen
-            val channelCount = if (openChannels > 0) openChannels else inChannels
-            Text(
-                if (openChannels > 0) "Eingänge des Interface ($openChannels geöffnet)"
-                else "Eingänge des Interface (laut Gerät $devChannels)",
-                style = MaterialTheme.typography.bodyMedium
-            )
-            for (c in 0 until channelCount.coerceAtMost(8)) {
-                Meter("In ${c + 1}", levelFraction(chMeters[c]), levelColor(chMeters[c]))
-            }
-            ChannelPicker("Mikrofon 1 – Eingang", P.SRC1, channelCount)
-            ChannelPicker("Mikrofon 2 – Eingang", P.SRC2, channelCount)
-            if (openChannels in 1 until inChannels) {
-                Text(
-                    "Das Gerät meldet $inChannels Eingänge, Android liefert aber nur $openChannels.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            ParamSlider("Mikrofon 1 – Gain", P.GAIN1, "dB", 1)
-            ParamSlider("Mikrofon 2 – Gain", P.GAIN2, "dB", 1)
-            ParamSlider("Master-Lautstärke", P.MASTER, "dB", 1)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Stumm", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = MicSettings[P.MUTE] > 0.5f,
-                    onCheckedChange = { MicSettings.set(P.MUTE, if (it) 1f else 0f) }
-                )
-            }
-        }
 
-        // ---- Erweitert: Aufnahme-Einstellungen (wirken beim nächsten Start, laufend = Neustart)
-        Section("Erweitert (Aufnahme)") {
-            val restart = {
-                if (running) {
-                    if (usbDirect) startAudio(ctx, AudioService.IN_USB_DIRECT, outId, 8)
-                    else startAudio(ctx, inId, outId, if (MicSettings.only2ch) devChannels.coerceAtMost(2) else devChannels)
+                    // ================================================= Effekte
+                    1 -> {
+                        Columns(wide) {
+                            Section("Equalizer", P.EQ_ON) {
+                                ParamSlider("Bässe (120 Hz)", P.EQ_LOW, "dB", 1)
+                                ParamSlider("Mitten", P.EQ_MID, "dB", 1)
+                                ParamSlider("Mitten-Frequenz", P.EQ_MID_HZ, "Hz", 0)
+                                ParamSlider("Höhen (8 kHz)", P.EQ_HIGH, "dB", 1)
+                                ParamSlider("Low-Cut (unter 20 Hz = aus)", P.LOWCUT_HZ, "Hz", 0)
+                            }
+                            Section("Kompressor", P.COMP_ON) {
+                                ParamSlider("Threshold", P.COMP_THRESH, "dB", 1)
+                                ParamSlider("Ratio", P.COMP_RATIO, ": 1", 1)
+                                ParamSlider("Attack", P.COMP_ATTACK, "ms", 0)
+                                ParamSlider("Release", P.COMP_RELEASE, "ms", 0)
+                                ParamSlider("Make-up-Gain", P.COMP_MAKEUP, "dB", 1)
+                            }
+                        }.and {
+                            Section("Reverb (Hall)", P.REVERB_ON) {
+                                ParamSlider("Raumgröße", P.REVERB_SIZE, "%", 0, 100f)
+                                ParamSlider("Dämpfung", P.REVERB_DAMP, "%", 0, 100f)
+                                ParamSlider("Anteil", P.REVERB_MIX, "%", 0, 100f)
+                            }
+                            Section("Delay (Echo)", P.DELAY_ON) {
+                                ParamSlider("Zeit", P.DELAY_TIME, "ms", 0)
+                                ParamSlider("Feedback", P.DELAY_FEEDBACK, "%", 0, 100f)
+                                ParamSlider("Anteil", P.DELAY_MIX, "%", 0, 100f)
+                            }
+                        }
+                        TextButton(onClick = { MicSettings.reset() }) { Text("Effekte und Pegel zurücksetzen") }
+                    }
+
+                    // ================================================= Tonhöhe
+                    2 -> {
+                        Section("Tonhöhe") {
+                            AndroidView(
+                                factory = { PitchView(it, false) },
+                                update = { it.germanNames = MicSettings.germanNames },
+                                modifier = Modifier.fillMaxWidth().height(if (wide) 260.dp else 190.dp)
+                            )
+                            if (!running) Hint("Die Anzeige läuft, sobald Audio gestartet ist.")
+                        }
+                        Section("Overlay über YouTube & Co.") {
+                            val allowed = Settings.canDrawOverlays(ctx)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Overlay anzeigen", modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = MicSettings.overlay,
+                                    onCheckedChange = { on ->
+                                        MicSettings.overlay = on
+                                        MicSettings.save(ctx)
+                                        if (on && !Settings.canDrawOverlays(ctx)) {
+                                            try {
+                                                ctx.startActivity(
+                                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + ctx.packageName))
+                                                )
+                                            } catch (e: Exception) {
+                                                // Gerät ohne Einstellungsseite (z. B. TV-Box): Hinweis unten
+                                            }
+                                        }
+                                        AudioService.instance?.updateOverlay()
+                                    }
+                                )
+                            }
+                            if (allowed) {
+                                Hint("Erlaubnis vorhanden. Overlay erscheint, sobald Audio läuft. Ziehen = verschieben, antippen = Kurve ein-/ausklappen, × = schließen.")
+                            } else {
+                                Hint(
+                                    "Erlaubnis fehlt. Auf Geräten ohne Einstellungsseite einmalig per ADB freischalten – " +
+                                        "das bleibt bei Updates erhalten:\nadb shell appops set de.essound.goldkehle SYSTEM_ALERT_WINDOW allow",
+                                    error = true
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Deutsche Notennamen (H statt B)", modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = MicSettings.germanNames,
+                                    onCheckedChange = {
+                                        MicSettings.germanNames = it
+                                        MicSettings.save(ctx)
+                                        AudioService.instance?.updateOverlay()
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // ================================================= Einstellungen
+                    else -> {
+                        Columns(wide) {
+                            Section("Eingang") {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("USB-Interface direkt (eigener Treiber)", style = MaterialTheme.typography.bodyMedium)
+                                        Hint("Empfohlen für TV-Boxen: Android gibt das Interface frei, YouTube spielt über die normalen Ausgänge.")
+                                    }
+                                    Switch(checked = usbDirect, onCheckedChange = {
+                                        MicSettings.usbDirect = it
+                                        MicSettings.save(ctx)
+                                        if (running) {
+                                            stopAudio(ctx)
+                                            if (!it) EngineState.message = "Damit Android das Interface wieder nutzt: einmal ab- und wieder anstecken."
+                                        }
+                                    })
+                                }
+                                if (usbDirect) {
+                                    val name = UsbDirect.openName ?: UsbDirect.find(ctx)?.let { UsbDirect.label(it) }
+                                    Text("Interface: " + (name ?: "keines gefunden"), style = MaterialTheme.typography.bodyMedium)
+                                } else {
+                                    DevicePicker("Eingabegerät", inputs, inId) {
+                                        inSel = it
+                                        if (running) startNow(inputId = it)
+                                    }
+                                    PresetPicker(MicSettings.inputPreset) {
+                                        MicSettings.inputPreset = it
+                                        MicSettings.save(ctx)
+                                        if (running) startNow()
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Nur Eingänge 1 und 2 öffnen", modifier = Modifier.weight(1f))
+                                        Switch(checked = MicSettings.only2ch, onCheckedChange = {
+                                            MicSettings.only2ch = it
+                                            MicSettings.save(ctx)
+                                            if (running) startNow()
+                                        })
+                                    }
+                                }
+                            }
+                        }.and {
+                            Section("Ausgang") {
+                                DevicePicker("Ausgabegerät", outputs, outId) {
+                                    outSel = it
+                                    if (running) startNow(outputId = it)
+                                }
+                                val inName = if (actualIn == AudioService.IN_USB_DIRECT) "USB direkt"
+                                else inputs.firstOrNull { it.id == actualIn }?.label
+                                val outName = outputs.firstOrNull { it.id == actualOut }?.label
+                                Hint(
+                                    if (running) "Läuft: ${inName ?: "?"} → ${outName ?: "Gerät #$actualOut"}"
+                                    else "Nach START hier prüfen, wohin der Ton geht.",
+                                    error = running && outId > 0 && actualOut > 0 && actualOut != outId
+                                )
+                                OutlinedButton(enabled = running && MicSettings[P.TEST_TONE] < 0.5f, onClick = { testTone() }) {
+                                    Text("Testton abspielen")
+                                }
+                                if (outDev?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
+                                    Hint("Bluetooth verzögert den Ton deutlich – zum Mitsingen besser Kabel verwenden.")
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Niedrige Latenz", modifier = Modifier.weight(1f))
+                                    Switch(checked = MicSettings.lowLatency, onCheckedChange = {
+                                        MicSettings.lowLatency = it
+                                        MicSettings.save(ctx)
+                                        if (running) startNow()
+                                    })
+                                }
+                            }
+                            Section("Diagnose") {
+                                Hint("Speichert Status und Protokoll in eine Datei, die du mir schicken kannst.")
+                                OutlinedButton(onClick = {
+                                    val f = saveDiagnose(ctx, inputs, outputs)
+                                    EngineState.message = if (f != null)
+                                        "Diagnose gespeichert. Holen per: adb pull $f"
+                                    else "Diagnose konnte nicht gespeichert werden."
+                                }) { Text("Diagnose speichern") }
+                                Hint("Version ${appVersion(ctx)}")
+                            }
+                        }
+                    }
                 }
+                Spacer(Modifier.height(24.dp))
             }
-            PresetPicker(MicSettings.inputPreset) {
-                MicSettings.inputPreset = it
-                MicSettings.save(ctx)
-                restart()
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Niedrige Latenz", modifier = Modifier.weight(1f))
-                Switch(checked = MicSettings.lowLatency, onCheckedChange = {
-                    MicSettings.lowLatency = it
-                    MicSettings.save(ctx)
-                    restart()
-                })
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Nur Eingänge 1 und 2 öffnen", modifier = Modifier.weight(1f))
-                Switch(checked = MicSettings.only2ch, onCheckedChange = {
-                    MicSettings.only2ch = it
-                    MicSettings.save(ctx)
-                    if (running && !usbDirect) startAudio(ctx, inId, outId, if (it) devChannels.coerceAtMost(2) else devChannels)
-                })
-            }
-            Text(
-                "Bricht der Eingang ab oder kommt kein Signal, hier nacheinander andere Einstellungen probieren. " +
-                    "Die Statuszeile oben zeigt, wie oft der Eingang neu verbunden werden musste.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
-
-        // ---- EQ
-        Section("Equalizer", P.EQ_ON) {
-            ParamSlider("Bässe (120 Hz)", P.EQ_LOW, "dB", 1)
-            ParamSlider("Mitten", P.EQ_MID, "dB", 1)
-            ParamSlider("Mitten-Frequenz", P.EQ_MID_HZ, "Hz", 0)
-            ParamSlider("Höhen (8 kHz)", P.EQ_HIGH, "dB", 1)
-        }
-        Section("Low-Cut (Trittschall)") {
-            ParamSlider("Grenzfrequenz (unter 20 Hz = aus)", P.LOWCUT_HZ, "Hz", 0)
-        }
-
-        // ---- Kompressor
-        Section("Kompressor", P.COMP_ON) {
-            ParamSlider("Threshold", P.COMP_THRESH, "dB", 1)
-            ParamSlider("Ratio", P.COMP_RATIO, ": 1", 1)
-            ParamSlider("Attack", P.COMP_ATTACK, "ms", 0)
-            ParamSlider("Release", P.COMP_RELEASE, "ms", 0)
-            ParamSlider("Make-up-Gain", P.COMP_MAKEUP, "dB", 1)
-        }
-
-        // ---- Delay
-        Section("Delay (Echo)", P.DELAY_ON) {
-            ParamSlider("Zeit", P.DELAY_TIME, "ms", 0)
-            ParamSlider("Feedback", P.DELAY_FEEDBACK, "%", 0, 100f)
-            ParamSlider("Anteil", P.DELAY_MIX, "%", 0, 100f)
-        }
-
-        // ---- Reverb
-        Section("Reverb (Hall)", P.REVERB_ON) {
-            ParamSlider("Raumgröße", P.REVERB_SIZE, "%", 0, 100f)
-            ParamSlider("Dämpfung", P.REVERB_DAMP, "%", 0, 100f)
-            ParamSlider("Anteil", P.REVERB_MIX, "%", 0, 100f)
-        }
-
-        TextButton(onClick = { MicSettings.reset() }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-            Text("Alle Einstellungen zurücksetzen")
-        }
-        Spacer(Modifier.height(24.dp))
     }
+}
+
+/** Ein- oder zweispaltig, je nach Bildschirmbreite */
+private class TwoColumns(val wide: Boolean, val left: @Composable ColumnScope.() -> Unit) {
+    @Composable
+    fun and(right: @Composable ColumnScope.() -> Unit) {
+        if (wide) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) { left() }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) { right() }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                left()
+                right()
+            }
+        }
+    }
+}
+
+private fun Columns(wide: Boolean, left: @Composable ColumnScope.() -> Unit) = TwoColumns(wide, left)
+
+@Composable
+private fun MicStrip(title: String, src: P, gain: P, channels: Int, meters: List<Float>) {
+    Section(title) {
+        ChannelPicker("Eingang", src, channels)
+        val s = MicSettings[src].toInt()
+        val lvl = if (s in 1..8) meters[s - 1] else 0f
+        Meter("Pegel", levelFraction(lvl), levelColor(lvl))
+        ParamSlider("Gain", gain, "dB", 1)
+    }
+}
+
+@Composable
+private fun Hint(text: String, error: Boolean = false) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+private fun appVersion(ctx: Context): String = try {
+    ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
+} catch (e: Exception) {
+    "?"
+}
+
+/** Status, Geräte, Einstellungen und das eigene Protokoll in eine Datei schreiben */
+private fun saveDiagnose(ctx: Context, inputs: List<Dev>, outputs: List<Dev>): String? = try {
+    val sb = StringBuilder()
+    sb.appendLine("Goldkehle ${appVersion(ctx)} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
+    sb.appendLine("Läuft: ${EngineState.running} · ${NativeEngine.info()}")
+    sb.appendLine("Meldung: ${EngineState.message ?: "-"}")
+    sb.appendLine("USB direkt: ${MicSettings.usbDirect} · ${NativeEngine.usbDescribe()}")
+    val um = ctx.getSystemService(Context.USB_SERVICE) as android.hardware.usb.UsbManager
+    um.deviceList.values.forEach { d ->
+        val ids = String.format("VID %04x PID %04x", d.vendorId, d.productId)
+        sb.appendLine("USB-Gerät: ${UsbDirect.label(d)} ($ids), Audio-Aufnahme: ${UsbDirect.isAudioCapture(d)}, Berechtigung: ${um.hasPermission(d)}")
+    }
+    sb.appendLine("Eingänge (Android): " + inputs.joinToString { "${it.label} #${it.id} ${it.channels}ch" })
+    sb.appendLine("Ausgänge (Android): " + outputs.joinToString { "${it.label} #${it.id}" })
+    sb.appendLine("Overlay erlaubt: ${Settings.canDrawOverlays(ctx)}")
+    sb.appendLine("Einstellungen: " + P.entries.joinToString { "${it.name}=${MicSettings[it]}" })
+    sb.appendLine("Modus=${MicSettings.inputPreset} niedrigeLatenz=${MicSettings.lowLatency} nur2=${MicSettings.only2ch}")
+    sb.appendLine()
+    sb.appendLine("---- Protokoll ----")
+    val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-t", "3000"))
+    sb.append(p.inputStream.bufferedReader().readText())
+    val dir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+    val f = java.io.File(dir, "goldkehle-diagnose.txt")
+    f.writeText(sb.toString())
+    f.absolutePath
+} catch (e: Exception) {
+    null
 }
 
 @Composable

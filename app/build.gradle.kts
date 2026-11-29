@@ -12,8 +12,8 @@ android {
         applicationId = "de.essound.goldkehle"
         minSdk = 28
         targetSdk = 35
-        versionCode = 9
-        versionName = "2.0"
+        versionCode = 10
+        versionName = "2.1"
 
         externalNativeBuild {
             cmake {
@@ -25,12 +25,25 @@ android {
         }
     }
 
+    // Fester Schlüssel im Repository: jede neue APK lässt sich über die alte installieren
+    // (adb install -r), Einstellungen und Overlay-Erlaubnis bleiben erhalten.
+    // Hinweis: Der Schlüssel ist öffentlich, solange das Repository öffentlich ist.
+    signingConfigs {
+        create("goldkehle") {
+            storeFile = file("goldkehle.jks")
+            storePassword = "goldkehle"
+            keyAlias = "goldkehle"
+            keyPassword = "goldkehle"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Mit dem Debug-Schlüssel signiert, damit die APK direkt installierbar ist.
-            // Für eine Veröffentlichung im Play Store einen eigenen Keystore eintragen.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("goldkehle")
+        }
+        debug {
+            signingConfig = signingConfigs.getByName("goldkehle")
         }
     }
 
