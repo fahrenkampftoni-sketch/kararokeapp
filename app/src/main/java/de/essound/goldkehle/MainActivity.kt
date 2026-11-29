@@ -162,19 +162,12 @@ private fun effectiveInput(list: List<Dev>, sel: Int): Int =
     if (sel == 0 || list.any { it.id == sel }) sel
     else list.firstOrNull { it.isUsb }?.id ?: 0
 
-/** Ausgang: bevorzugt den normalen Geräteausgang (nicht das USB-Interface). */
-private fun effectiveOutput(list: List<Dev>, sel: Int): Int {
-    if (sel == 0 || list.any { it.id == sel }) return sel
-    val order = listOf(
-        AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_AUX_LINE,
-        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC,
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_LINE_DIGITAL,
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-    )
-    for (t in order) list.firstOrNull { it.type == t }?.let { return it.id }
-    return 0
-}
+/**
+ * Ausgang: standardmäßig "Automatisch" = dorthin, wohin Android auch YouTube & Co. schickt.
+ * Ist ein USB-Interface mit Ausgängen angesteckt, ist das das Interface.
+ */
+private fun effectiveOutput(list: List<Dev>, sel: Int): Int =
+    if (sel <= 0 || list.none { it.id == sel }) 0 else sel
 
 private fun startAudio(ctx: Context, inId: Int, outId: Int, channels: Int) {
     val i = Intent(ctx, AudioService::class.java)
@@ -584,7 +577,7 @@ private fun ChannelPicker(title: String, p: P, channels: Int) {
 @Composable
 private fun DevicePicker(title: String, devices: List<Dev>, selectedId: Int, onSelect: (Int) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
-    val auto = "Automatisch (Systemstandard)"
+    val auto = "Automatisch (wie andere Apps)"
     val current = devices.firstOrNull { it.id == selectedId }?.label ?: auto
     Column {
         Text(title, style = MaterialTheme.typography.bodyMedium)
