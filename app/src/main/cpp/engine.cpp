@@ -1,0 +1,215 @@
+// Karaoke Mic – Audio-Engine (AAudio, Full-Duplex) + JNI
+// Ausgang läuft per Callback, der Eingang wird darin nicht-blockierend gelesen.
+#include <aaudio/AAudio.h>
+#include <android/log.h>
+#include <jni.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "dsp.h"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "KaraokeMic", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "KaraokeMic", __VA_ARGS__)
+
+namespace {
+
+const int kChunk = 1024;   // max. Frames pro Verarbeitungsblock
+
+struct Engine {
+    std::mutex lock;
+    AAudioStream* in = nullptr;
+    AAudioStream* out = nullptr;
+    kdsp::Processor proc;
+    std::vector<float> buf;
+    int inCh = 1, outCh = 2;
+    int drain = 0;
+    int64_t maxBacklog = 2048;
+    std::atomic<bool> disconnected{false};
+    std::string info = "gestoppt";
+};
+
+Engine gEngine;
+
+aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData, int32_t numFrames) {
+    auto* e = static_cast<Engine*>(user);
+    auto* out = static_cast<float*>(audioData);
+    float* buf = e->buf.data();
+    const int inCh = e->inCh, outCh = e->outCh;
+
+    // Direkt nach dem Start: aufgelaufene Eingangsdaten verwerfen -> minimale Latenz
+    if (e->drain > 0) {
+        e->drain--;
+        while (AAudioStream_read(e->in, buf, kChunk, 0) > 0) {}
+        memset(out, 0, sizeof(float) * (size_t)numFrames * (size_t)outCh);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+
+    int done = 0;
+    while (done < numFrames) {
+        int n = std::min(numFrames - done, kChunk);
+        int got = AAudioStream_read(e->in, buf, n, 0);
+        if (got < 0) got = 0;
+        if (got < n) memset(buf + got * inCh, 0, sizeof(float) * (size_t)(n - got) * (size_t)inCh);
+        e->proc.process(buf, inCh, out + done * outCh, outCh, n);
+        done += n;
+    }
+
+    // Ein- und Ausgabegerät haben getrennte Taktgeber: läuft der Eingang voraus,
+    // überschüssige Frames verwerfen, damit die Latenz nicht anwächst.
+    int64_t backlog = AAudioStream_getFramesWritten(e->in) - AAudioStream_getFramesRead(e->in);
+    if (backlog > e->maxBacklog) {
+        int64_t drop = backlog - numFrames;
+        while (drop > 0) {
+            int n = (int)std::min<int64_t>(drop, kChunk);
+            int got = AAudioStream_read(e->in, buf, n, 0);
+            if (got <= 0) break;
+            drop -= got;
+        }
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void onError(AAudioStream*, void* user, aaudio_result_t error) {
+    LOGE("Stream-Fehler: %s", AAudio_convertResultToText(error));
+    static_cast<Engine*>(user)->disconnected.store(true);
+}
+
+void closeStream(AAudioStream*& s) {
+    if (!s) return;
+    AAudioStream_requestStop(s);
+    aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    AAudioStream_waitForStateChange(s, AAUDIO_STREAM_STATE_STOPPING, &next, 300 * 1000000LL);
+    AAudioStream_close(s);
+    s = nullptr;
+}
+
+void stopLocked(Engine& e) {
+    closeStream(e.out);   // zuerst den Ausgang: danach läuft kein Callback mehr
+    closeStream(e.in);
+}
+
+int fail(Engine& e, const char* what, aaudio_result_t r) {
+    e.info = std::string(what) + ": " + AAudio_convertResultToText(r);
+    LOGE("%s", e.info.c_str());
+    stopLocked(e);
+    return -1;
+}
+
+int startLocked(Engine& e, int inDevice, int outDevice, int inChannels) {
+    stopLocked(e);
+    e.disconnected.store(false);
+    aaudio_result_t r;
+
+    // ---- Ausgang ----
+    AAudioStreamBuilder* b = nullptr;
+    r = AAudio_createStreamBuilder(&b);
+    if (r != AAUDIO_OK) return fail(e, "Builder", r);
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setChannelCount(b, 2);
+    AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
+    if (outDevice > 0) AAudioStreamBuilder_setDeviceId(b, outDevice);
+    AAudioStreamBuilder_setDataCallback(b, onAudio, &e);
+    AAudioStreamBuilder_setErrorCallback(b, onError, &e);
+    r = AAudioStreamBuilder_openStream(b, &e.out);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK) return fail(e, "Ausgang", r);
+
+    const int sr = AAudioStream_getSampleRate(e.out);
+    const int outBurst = AAudioStream_getFramesPerBurst(e.out);
+    e.outCh = AAudioStream_getChannelCount(e.out);
+    AAudioStream_setBufferSizeInFrames(e.out, outBurst * 2);
+
+    // ---- Eingang (gleiche Abtastrate wie der Ausgang) ----
+    b = nullptr;
+    r = AAudio_createStreamBuilder(&b);
+    if (r != AAUDIO_OK) return fail(e, "Builder", r);
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setSampleRate(b, sr);
+    AAudioStreamBuilder_setChannelCount(b, inChannels >= 2 ? 2 : 1);
+    // Ohne Echo-Unterdrückung/AGC des Systems, auf geringe Latenz optimiert
+    AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
+    if (inDevice > 0) AAudioStreamBuilder_setDeviceId(b, inDevice);
+    AAudioStreamBuilder_setErrorCallback(b, onError, &e);
+    r = AAudioStreamBuilder_openStream(b, &e.in);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK) return fail(e, "Eingang", r);
+    if (AAudioStream_getFormat(e.in) != AAUDIO_FORMAT_PCM_FLOAT ||
+        AAudioStream_getFormat(e.out) != AAUDIO_FORMAT_PCM_FLOAT)
+        return fail(e, "Format", AAUDIO_ERROR_INVALID_FORMAT);
+
+    e.inCh = AAudioStream_getChannelCount(e.in);
+    const int inBurst = AAudioStream_getFramesPerBurst(e.in);
+    e.buf.assign((size_t)kChunk * (size_t)std::max(e.inCh, 1), 0.0f);
+    e.maxBacklog = std::max<int64_t>(sr / 50, 4LL * std::max(inBurst, outBurst));
+    e.drain = 20;
+    e.proc.prepare((float)sr);
+
+    r = AAudioStream_requestStart(e.in);
+    if (r != AAUDIO_OK) return fail(e, "Start Eingang", r);
+    r = AAudioStream_requestStart(e.out);
+    if (r != AAUDIO_OK) return fail(e, "Start Ausgang", r);
+
+    char txt[160];
+    snprintf(txt, sizeof(txt), "%d Hz · Eingang %d Kanal/Kanäle · Puffer %d/%d Frames",
+             sr, e.inCh, inBurst, outBurst);
+    e.info = txt;
+    LOGI("%s", txt);
+    return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL
+Java_de_essound_karaokemic_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    return startLocked(gEngine, inDev, outDev, inCh);
+}
+
+JNIEXPORT void JNICALL
+Java_de_essound_karaokemic_NativeEngine_stop(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    stopLocked(gEngine);
+}
+
+JNIEXPORT void JNICALL
+Java_de_essound_karaokemic_NativeEngine_setParam(JNIEnv*, jobject, jint id, jfloat value) {
+    gEngine.proc.setParam(id, value);
+}
+
+// out[0] = Eingangspegel (Peak, linear), out[1] = Ausgangspegel, out[2] = Gain-Reduction in dB
+JNIEXPORT void JNICALL
+Java_de_essound_karaokemic_NativeEngine_readMeters(JNIEnv* env, jobject, jfloatArray arr) {
+    if (!arr || env->GetArrayLength(arr) < 3) return;
+    jfloat v[3];
+    v[0] = gEngine.proc.meterIn.exchange(0.0f);
+    v[1] = gEngine.proc.meterOut.exchange(0.0f);
+    v[2] = gEngine.proc.meterGr.exchange(0.0f);
+    env->SetFloatArrayRegion(arr, 0, 3, v);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_de_essound_karaokemic_NativeEngine_isDisconnected(JNIEnv*, jobject) {
+    return gEngine.disconnected.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_de_essound_karaokemic_NativeEngine_info(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    return env->NewStringUTF(gEngine.info.c_str());
+}
+
+}  // extern "C"

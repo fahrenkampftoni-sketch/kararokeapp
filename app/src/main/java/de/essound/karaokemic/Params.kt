@@ -1,0 +1,94 @@
+package de.essound.karaokemic
+
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+/** JNI-Brücke zur C++-Engine (engine.cpp). */
+object NativeEngine {
+    init {
+        System.loadLibrary("karaokemic")
+    }
+
+    external fun start(inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int): Int
+    external fun stop()
+    external fun setParam(id: Int, value: Float)
+    external fun readMeters(out: FloatArray)
+    external fun isDisconnected(): Boolean
+    external fun info(): String
+}
+
+/**
+ * Alle Parameter. ACHTUNG: Reihenfolge muss mit enum Param in dsp.h übereinstimmen
+ * (ordinal = Parameter-ID).
+ */
+enum class P(val def: Float, val min: Float, val max: Float) {
+    GAIN1(0f, -20f, 30f),
+    GAIN2(0f, -20f, 30f),
+    INPUT_MODE(0f, 0f, 2f),
+    LOWCUT_HZ(80f, 0f, 300f),
+    EQ_ON(1f, 0f, 1f),
+    EQ_LOW(0f, -12f, 12f),
+    EQ_MID(0f, -12f, 12f),
+    EQ_MID_HZ(1000f, 200f, 5000f),
+    EQ_HIGH(0f, -12f, 12f),
+    COMP_ON(1f, 0f, 1f),
+    COMP_THRESH(-18f, -50f, 0f),
+    COMP_RATIO(3f, 1f, 20f),
+    COMP_ATTACK(10f, 1f, 100f),
+    COMP_RELEASE(150f, 20f, 1000f),
+    COMP_MAKEUP(0f, 0f, 24f),
+    DELAY_ON(0f, 0f, 1f),
+    DELAY_TIME(300f, 20f, 1500f),
+    DELAY_FEEDBACK(0.3f, 0f, 0.9f),
+    DELAY_MIX(0.25f, 0f, 1f),
+    REVERB_ON(1f, 0f, 1f),
+    REVERB_SIZE(0.6f, 0f, 1f),
+    REVERB_DAMP(0.5f, 0f, 1f),
+    REVERB_MIX(0.25f, 0f, 1f),
+    MASTER(0f, -40f, 12f),
+    MUTE(0f, 0f, 1f),
+}
+
+/** Aktuelle Parameterwerte (Compose-State) + Speicherung in SharedPreferences. */
+object MicSettings {
+    private const val PREFS = "karaoke_mic"
+    private var loaded = false
+
+    val values = mutableStateListOf<Float>().apply { P.entries.forEach { add(it.def) } }
+
+    operator fun get(p: P): Float = values[p.ordinal]
+
+    fun set(p: P, v: Float) {
+        val c = v.coerceIn(p.min, p.max)
+        values[p.ordinal] = c
+        NativeEngine.setParam(p.ordinal, c)
+    }
+
+    fun load(ctx: Context) {
+        if (loaded) return
+        loaded = true
+        val sp = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // Stumm wird bewusst nicht wiederhergestellt
+        P.entries.forEach { p -> set(p, if (p == P.MUTE) 0f else sp.getFloat(p.name, p.def)) }
+    }
+
+    fun save(ctx: Context) {
+        val e = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        P.entries.forEach { e.putFloat(it.name, values[it.ordinal]) }
+        e.apply()
+    }
+
+    fun reset() {
+        P.entries.forEach { set(it, it.def) }
+    }
+}
+
+/** Zustand der Engine, wird von Service und Oberfläche geteilt. */
+object EngineState {
+    var running by mutableStateOf(false)
+    var info by mutableStateOf("")
+    var message by mutableStateOf<String?>(null)
+}
