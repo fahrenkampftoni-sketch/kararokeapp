@@ -12,7 +12,12 @@ object NativeEngine {
         System.loadLibrary("goldkehle")
     }
 
-    external fun start(inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int, sdkInt: Int): Int
+    external fun start(
+        inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int, sdkInt: Int,
+        inputPreset: Int, lowLatency: Boolean
+    ): Int
+
+    external fun restartInput(): Int
     external fun stop()
     external fun setParam(id: Int, value: Float)
     external fun readMeters(out: FloatArray)
@@ -73,6 +78,15 @@ object MicSettings {
     /** Deutsche Notennamen (H statt B) */
     var germanNames by mutableStateOf(true)
 
+    /** Aufnahme-Modus (AAudio-Input-Preset): -1 = automatisch, 0 = ohne Vorgabe */
+    var inputPreset by mutableStateOf(-1)
+
+    /** Niedrige Latenz (schneller Audiopfad); aus = normaler, oft stabilerer Pfad */
+    var lowLatency by mutableStateOf(true)
+
+    /** Nur Eingänge 1 und 2 des Interface öffnen */
+    var only2ch by mutableStateOf(false)
+
     operator fun get(p: P): Float = values[p.ordinal]
 
     fun set(p: P, v: Float) {
@@ -89,6 +103,9 @@ object MicSettings {
         P.entries.forEach { p -> set(p, if (p == P.MUTE || p == P.TEST_TONE) 0f else sp.getFloat(p.name, p.def)) }
         overlay = sp.getBoolean("overlay", false)
         germanNames = sp.getBoolean("germanNames", true)
+        inputPreset = sp.getInt("inputPreset", -1)
+        lowLatency = sp.getBoolean("lowLatency", true)
+        only2ch = sp.getBoolean("only2ch", false)
     }
 
     fun save(ctx: Context) {
@@ -96,6 +113,9 @@ object MicSettings {
         P.entries.forEach { e.putFloat(it.name, values[it.ordinal]) }
         e.putBoolean("overlay", overlay)
         e.putBoolean("germanNames", germanNames)
+        e.putInt("inputPreset", inputPreset)
+        e.putBoolean("lowLatency", lowLatency)
+        e.putBoolean("only2ch", only2ch)
         e.apply()
     }
 

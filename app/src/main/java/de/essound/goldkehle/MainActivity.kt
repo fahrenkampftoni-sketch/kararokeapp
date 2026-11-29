@@ -209,7 +209,8 @@ private fun App() {
     var outSel by rememberSaveable { mutableStateOf(-1) }
     val inId = effectiveInput(inputs, inSel)
     val outId = effectiveOutput(outputs, outSel)
-    val inChannels = inputs.firstOrNull { it.id == inId }?.channels ?: 2
+    val devChannels = inputs.firstOrNull { it.id == inId }?.channels ?: 2
+    val inChannels = if (MicSettings.only2ch) devChannels.coerceAtMost(2) else devChannels
     val outDev = outputs.firstOrNull { it.id == outId }
 
     val running = EngineState.running
@@ -347,7 +348,7 @@ private fun App() {
         Section("Ein- / Ausgang") {
             DevicePicker("Eingang (Mikrofon)", inputs, inId) {
                 inSel = it
-                if (running) startAudio(ctx, it, outId, inputs.firstOrNull { d -> d.id == it }?.channels ?: 2)
+                if (running) startAudio(ctx, it, outId, (inputs.firstOrNull { d -> d.id == it }?.channels ?: 2).let { c -> if (MicSettings.only2ch) c.coerceAtMost(2) else c })
             }
             DevicePicker("Ausgang", outputs, outId) {
                 outSel = it
@@ -400,7 +401,7 @@ private fun App() {
             val channelCount = if (openChannels > 0) openChannels else inChannels
             Text(
                 if (openChannels > 0) "Eingänge des Interface ($openChannels geöffnet)"
-                else "Eingänge des Interface (laut Gerät $inChannels)",
+                else "Eingänge des Interface (laut Gerät $devChannels)",
                 style = MaterialTheme.typography.bodyMedium
             )
             for (c in 0 until channelCount.coerceAtMost(8)) {
@@ -425,6 +426,38 @@ private fun App() {
                     onCheckedChange = { MicSettings.set(P.MUTE, if (it) 1f else 0f) }
                 )
             }
+        }
+
+        // ---- Erweitert: Aufnahme-Einstellungen (wirken beim nächsten Start, laufend = Neustart)
+        Section("Erweitert (Aufnahme)") {
+            val restart = { if (running) startAudio(ctx, inId, outId, if (MicSettings.only2ch) devChannels.coerceAtMost(2) else devChannels) }
+            PresetPicker(MicSettings.inputPreset) {
+                MicSettings.inputPreset = it
+                MicSettings.save(ctx)
+                restart()
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Niedrige Latenz", modifier = Modifier.weight(1f))
+                Switch(checked = MicSettings.lowLatency, onCheckedChange = {
+                    MicSettings.lowLatency = it
+                    MicSettings.save(ctx)
+                    restart()
+                })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Nur Eingänge 1 und 2 öffnen", modifier = Modifier.weight(1f))
+                Switch(checked = MicSettings.only2ch, onCheckedChange = {
+                    MicSettings.only2ch = it
+                    MicSettings.save(ctx)
+                    if (running) startAudio(ctx, inId, outId, if (it) devChannels.coerceAtMost(2) else devChannels)
+                })
+            }
+            Text(
+                "Bricht der Eingang ab oder kommt kein Signal, hier nacheinander andere Einstellungen probieren. " +
+                    "Die Statuszeile oben zeigt, wie oft der Eingang neu verbunden werden musste.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
         // ---- EQ
@@ -495,6 +528,33 @@ private fun ParamSlider(label: String, p: P, unit: String, decimals: Int, scale:
             Text("%.${decimals}f %s".format(v * scale, unit), style = MaterialTheme.typography.bodyMedium)
         }
         Slider(value = v, onValueChange = { MicSettings.set(p, it) }, valueRange = p.min..p.max)
+    }
+}
+
+private val presetOptions = listOf(
+    -1 to "Automatisch",
+    1 to "Standard-Mikrofon",
+    9 to "Unverarbeitet",
+    6 to "Spracherkennung",
+    5 to "Camcorder",
+    10 to "Gesang (ab Android 10)",
+    0 to "Ohne Vorgabe",
+)
+
+@Composable
+private fun PresetPicker(value: Int, onSelect: (Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val label = presetOptions.firstOrNull { it.first == value }?.second ?: "Modus $value"
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Aufnahme-Modus", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Box {
+            OutlinedButton(onClick = { expanded = true }) { Text(label) }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                presetOptions.forEach { (v, l) ->
+                    DropdownMenuItem(text = { Text(l) }, onClick = { expanded = false; onSelect(v) })
+                }
+            }
+        }
     }
 }
 

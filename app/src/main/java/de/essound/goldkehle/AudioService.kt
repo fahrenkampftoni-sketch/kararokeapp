@@ -45,14 +45,28 @@ class AudioService : Service() {
     private var startIn = 0
     private var startOut = 0
     private var startCh = 2
-    private var restarts = 0          // Neustarts in Folge
-    private var totalRestarts = 0
-    private var lastRestart = 0L
+    private val restartTimes = ArrayDeque<Long>()   // Zeitpunkte der letzten Neustarts
+    private var inputReconnects = 0
+    private var fullRestarts = 0
+    private var baseInfo = ""
+
+    private fun startEngine(inId: Int, outId: Int): Int = NativeEngine.start(
+        inId, outId, startCh, android.os.Build.VERSION.SDK_INT,
+        MicSettings.inputPreset, MicSettings.lowLatency
+    )
+
+    private fun showInfo() {
+        baseInfo = NativeEngine.info()
+        EngineState.info = if (inputReconnects + fullRestarts == 0) baseInfo
+        else "$baseInfo · Eingang neu verbunden: ${inputReconnects + fullRestarts}×"
+    }
 
     /**
-     * Überwacht Ein- und Ausgang. Hängt der Eingang (kein Signal mehr, Fehler) oder fällt der
-     * Ausgang weg, wird die Engine automatisch neu gestartet. Nach 5 erfolglosen Versuchen in
-     * Folge wird aufgegeben.
+     * Überwacht Ein- und Ausgang alle 200 ms.
+     * - Eingang hängt / liefert exakt Stille / meldet Fehler: nur den Eingang neu öffnen
+     *   (dauert Sekundenbruchteile, der Ausgang läuft weiter).
+     * - Ausgang weg oder Eingang-Neustart klappt nicht: alles neu starten.
+     * - Mehr als 15 Neustarts in 30 s: aufgeben.
      */
     private val watchdog = object : Runnable {
         override fun run() {
@@ -60,36 +74,33 @@ class AudioService : Service() {
             val outLost = NativeEngine.isDisconnected()
             val inState = NativeEngine.inputState()
             if (outLost || inState != 0) {
-                val reason = when {
-                    outLost -> "Ausgang getrennt"
-                    inState == 2 -> "Eingang-Fehler"
-                    else -> "kein Eingangssignal"
-                }
-                restarts++
-                if (restarts > 5) {
-                    EngineState.message = "Audio gestoppt: $reason – auch nach 5 Neustarts. " +
-                        "Interface ab- und wieder anstecken, dann erneut starten."
+                while (restartTimes.isNotEmpty() && now - restartTimes.first() > 30_000) restartTimes.removeFirst()
+                restartTimes.addLast(now)
+                if (restartTimes.size > 15) {
+                    EngineState.message = "Audio gestoppt: Der Eingang bricht ständig ab. Unter " +
+                        "„Erweitert“ einen anderen Aufnahme-Modus oder „Niedrige Latenz“ aus probieren."
                     stopSelf()
                     return
                 }
-                var rc = NativeEngine.start(startIn, startOut, startCh, android.os.Build.VERSION.SDK_INT)
-                if (rc != 0) {
+                var ok = false
+                if (!outLost) {
+                    ok = NativeEngine.restartInput() == 0
+                    if (ok) inputReconnects++
+                }
+                if (!ok) {
+                    var rc = startEngine(startIn, startOut)
                     // Gerät hat nach dem Wiederanstecken evtl. eine neue ID: Systemstandard versuchen
-                    rc = NativeEngine.start(0, 0, startCh, android.os.Build.VERSION.SDK_INT)
+                    if (rc != 0) rc = startEngine(0, 0)
+                    if (rc != 0) {
+                        EngineState.message = "Audio gestoppt, Neustart fehlgeschlagen (${NativeEngine.info()})"
+                        stopSelf()
+                        return
+                    }
+                    fullRestarts++
                 }
-                if (rc != 0) {
-                    EngineState.message = "Audio gestoppt: $reason, Neustart fehlgeschlagen (${NativeEngine.info()})"
-                    stopSelf()
-                    return
-                }
-                totalRestarts++
-                lastRestart = now
-                EngineState.info = NativeEngine.info()
-                EngineState.message = "Audio automatisch neu gestartet ($reason) – bisher ${totalRestarts}×"
-            } else if (restarts > 0 && now - lastRestart > 30_000) {
-                restarts = 0                 // 30 s stabil: Zähler zurücksetzen
+                showInfo()
             }
-            handler.postDelayed(this, 1000)
+            handler.postDelayed(this, 200)
         }
     }
 
@@ -120,16 +131,17 @@ class AudioService : Service() {
         startIn = intent.getIntExtra(EXTRA_IN, 0)
         startOut = intent.getIntExtra(EXTRA_OUT, 0)
         startCh = intent.getIntExtra(EXTRA_CH, 2)
-        restarts = 0
-        totalRestarts = 0
-        val rc = NativeEngine.start(startIn, startOut, startCh, android.os.Build.VERSION.SDK_INT)
+        restartTimes.clear()
+        inputReconnects = 0
+        fullRestarts = 0
+        val rc = startEngine(startIn, startOut)
         if (rc == 0) {
-            EngineState.info = NativeEngine.info()
+            showInfo()
             EngineState.message = null
             EngineState.running = true
             instance = this
             updateOverlay()
-            handler.postDelayed(watchdog, 1000)
+            handler.postDelayed(watchdog, 500)
         } else {
             EngineState.message = "Audio konnte nicht gestartet werden (${NativeEngine.info()})"
             stopSelf()

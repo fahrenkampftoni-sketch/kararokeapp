@@ -1,8 +1,12 @@
 // Goldkehle – Audio-Engine (AAudio, Full-Duplex) + JNI
 // Ausgang läuft per Callback, der Eingang wird darin nicht-blockierend gelesen.
+// Der Eingang kann im laufenden Betrieb allein neu geöffnet werden (restartInput),
+// ohne den Ausgang anzuhalten – nötig auf Geräten, deren Audiosystem den
+// Aufnahmekanal zwischendurch verwirft.
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <jni.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,21 +24,33 @@
 namespace {
 
 const int kChunk = 1024;   // max. Frames pro Verarbeitungsblock
+const int kMaxIn = 8;      // max. Eingangskanäle
+
+struct OpenCfg {
+    int inDevice = 0, outDevice = 0, inChannels = 2, sdk = 28;
+    int preset = -1;        // -1 = automatisch, 0 = ohne Vorgabe, sonst AAudio-Preset
+    bool lowLatency = true;
+};
 
 struct Engine {
     std::mutex lock;
-    AAudioStream* in = nullptr;
+    AAudioStream* in = nullptr;                 // gehört dem Steuer-Thread
     AAudioStream* out = nullptr;
+    std::atomic<AAudioStream*> inLive{nullptr}; // was der Audio-Callback benutzen darf
+    std::atomic<int> cbBusy{0};
     kdsp::Processor proc;
     std::vector<float> buf;
-    int inCh = 1, outCh = 2;
-    int drain = 0;
+    std::atomic<int> inCh{1};
+    int outCh = 2;
+    std::atomic<int> drain{0};
     int64_t maxBacklog = 2048;
     std::atomic<bool> disconnected{false};
     std::atomic<bool> running{false};
     std::atomic<bool> inputError{false};       // Fehler-Callback des Eingangs
     std::atomic<int64_t> stallFrames{0};       // Frames ohne echtes Eingangssignal am Stück
     int sampleRate = 48000;
+    int outBurst = 192, inBurst = 192;
+    OpenCfg cfg;
     std::string info = "gestoppt";
 };
 
@@ -44,44 +60,53 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
     auto* e = static_cast<Engine*>(user);
     auto* out = static_cast<float*>(audioData);
     float* buf = e->buf.data();
-    const int inCh = e->inCh, outCh = e->outCh;
+    const int outCh = e->outCh;
 
-    // Direkt nach dem Start: aufgelaufene Eingangsdaten verwerfen -> minimale Latenz
-    if (e->drain > 0) {
-        e->drain--;
-        while (AAudioStream_read(e->in, buf, kChunk, 0) > 0) {}
-        memset(out, 0, sizeof(float) * (size_t)numFrames * (size_t)outCh);
-        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    e->cbBusy.store(1);
+    AAudioStream* in = e->inLive.load();
+    const int inCh = e->inCh.load();
+
+    if (in && e->drain.load(std::memory_order_relaxed) > 0) {
+        // Direkt nach dem (Neu-)Start: aufgelaufene Eingangsdaten verwerfen -> minimale Latenz
+        e->drain.fetch_sub(1, std::memory_order_relaxed);
+        while (AAudioStream_read(in, buf, kChunk, 0) > 0) {}
+        in = nullptr;                           // diesen Block ohne Eingang verarbeiten
     }
 
     int done = 0;
     while (done < numFrames) {
         int n = std::min(numFrames - done, kChunk);
-        int got = AAudioStream_read(e->in, buf, n, 0);
-        if (got < 0) got = 0;
-        // Ein echtes Interface rauscht immer minimal: exakt 0.0 über längere Zeit heißt,
-        // dass der Eingang hängt oder vom System stummgeschaltet wurde.
-        bool live = false;
-        for (int i = 0, m = got * inCh; i < m; i++) if (buf[i] != 0.0f) { live = true; break; }
-        if (live) e->stallFrames.store(0, std::memory_order_relaxed);
-        else e->stallFrames.fetch_add(n, std::memory_order_relaxed);
+        int got = 0;
+        if (in) {
+            got = AAudioStream_read(in, buf, n, 0);
+            if (got < 0) got = 0;
+            // Ein echtes Interface rauscht immer minimal: exakt 0.0 heißt, dass der
+            // Eingang hängt oder vom System stummgeschaltet wurde.
+            bool live = false;
+            for (int i = 0, m = got * inCh; i < m; i++) if (buf[i] != 0.0f) { live = true; break; }
+            if (live) e->stallFrames.store(0, std::memory_order_relaxed);
+            else e->stallFrames.fetch_add(n, std::memory_order_relaxed);
+        }
         if (got < n) memset(buf + got * inCh, 0, sizeof(float) * (size_t)(n - got) * (size_t)inCh);
-        e->proc.process(buf, inCh, out + done * outCh, outCh, n);
+        e->proc.process(buf, inCh, out + done * outCh, outCh, n);   // Hall/Echo klingen weiter aus
         done += n;
     }
 
     // Ein- und Ausgabegerät haben getrennte Taktgeber: läuft der Eingang voraus,
     // überschüssige Frames verwerfen, damit die Latenz nicht anwächst.
-    int64_t backlog = AAudioStream_getFramesWritten(e->in) - AAudioStream_getFramesRead(e->in);
-    if (backlog > e->maxBacklog) {
-        int64_t drop = backlog - numFrames;
-        while (drop > 0) {
-            int n = (int)std::min<int64_t>(drop, kChunk);
-            int got = AAudioStream_read(e->in, buf, n, 0);
-            if (got <= 0) break;
-            drop -= got;
+    if (in) {
+        int64_t backlog = AAudioStream_getFramesWritten(in) - AAudioStream_getFramesRead(in);
+        if (backlog > e->maxBacklog) {
+            int64_t drop = backlog - numFrames;
+            while (drop > 0) {
+                int n = (int)std::min<int64_t>(drop, kChunk);
+                int got = AAudioStream_read(in, buf, n, 0);
+                if (got <= 0) break;
+                drop -= got;
+            }
         }
     }
+    e->cbBusy.store(0);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -105,9 +130,16 @@ void closeStream(AAudioStream*& s) {
     s = nullptr;
 }
 
+// Eingang für den Callback sperren und warten, bis kein Callback ihn mehr benutzt
+void detachInput(Engine& e) {
+    e.inLive.store(nullptr);
+    for (int i = 0; i < 400 && e.cbBusy.load(); i++) usleep(500);
+}
+
 void stopLocked(Engine& e) {
     e.running.store(false);
-    closeStream(e.out);   // zuerst den Ausgang: danach läuft kein Callback mehr
+    detachInput(e);
+    closeStream(e.out);   // danach läuft kein Callback mehr
     closeStream(e.in);
 }
 
@@ -118,8 +150,87 @@ int fail(Engine& e, const char* what, aaudio_result_t r) {
     return -1;
 }
 
-int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk) {
+// Öffnet den Eingang mit der Abtastrate des Ausgangs. Probiert die gewünschte Kanalzahl,
+// dann 2, dann 1 – jeweils mit dem gewählten Aufnahme-Modus und notfalls ohne.
+aaudio_result_t openInput(Engine& e, AAudioStream** stream) {
+    const OpenCfg& c = e.cfg;
+    int preset = c.preset;
+    if (preset < 0) preset = c.sdk >= 29 ? AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE
+                                         : AAUDIO_INPUT_PRESET_VOICE_RECOGNITION;
+    const int presets[2] = {preset, 0};
+    const int want = std::min(std::max(c.inChannels, 1), kMaxIn);
+    const int chTry[3] = {want, 2, 1};
+
+    aaudio_result_t r = AAUDIO_ERROR_INTERNAL;
+    *stream = nullptr;
+    for (int ci = 0; ci < 3 && r != AAUDIO_OK; ci++) {
+        if (ci > 0 && chTry[ci] >= want) continue;      // nur kleinere Kanalzahlen nachprobieren
+        for (int attempt = 0; attempt < 2 && r != AAUDIO_OK; attempt++) {
+            if (attempt == 1 && presets[0] == 0) break;
+            AAudioStreamBuilder* b = nullptr;
+            r = AAudio_createStreamBuilder(&b);
+            if (r != AAUDIO_OK) return r;
+            AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+            AAudioStreamBuilder_setPerformanceMode(
+                b, c.lowLatency ? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY : AAUDIO_PERFORMANCE_MODE_NONE);
+            AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+            AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+            AAudioStreamBuilder_setSampleRate(b, e.sampleRate);
+            AAudioStreamBuilder_setChannelCount(b, chTry[ci]);
+            if (presets[attempt] != 0) AAudioStreamBuilder_setInputPreset(b, presets[attempt]);
+            if (c.inDevice > 0) AAudioStreamBuilder_setDeviceId(b, c.inDevice);
+            AAudioStreamBuilder_setErrorCallback(b, onError, &e);
+            r = AAudioStreamBuilder_openStream(b, stream);
+            AAudioStreamBuilder_delete(b);
+            if (r != AAUDIO_OK) {
+                LOGE("Eingang %d Kanäle, Modus %d: %s", chTry[ci], presets[attempt], AAudio_convertResultToText(r));
+                *stream = nullptr;
+            } else if (AAudioStream_getFormat(*stream) != AAUDIO_FORMAT_PCM_FLOAT) {
+                AAudioStream_close(*stream);
+                *stream = nullptr;
+                r = AAUDIO_ERROR_INVALID_FORMAT;
+            } else {
+                LOGI("Eingang geöffnet: %d Kanäle, Modus %d, Leistungsmodus %d",
+                     AAudioStream_getChannelCount(*stream), presets[attempt],
+                     AAudioStream_getPerformanceMode(*stream));
+            }
+        }
+    }
+    return r;
+}
+
+void updateInfo(Engine& e) {
+    char txt[200];
+    snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Puffer %d/%d Frames%s",
+             e.sampleRate, e.inCh.load(), e.inBurst, e.outBurst,
+             e.cfg.lowLatency ? "" : " · normale Latenz");
+    e.info = txt;
+}
+
+// Eingang neu starten, Ausgang läuft weiter
+int restartInputLocked(Engine& e) {
+    if (!e.out) return -1;
+    detachInput(e);
+    closeStream(e.in);
+    e.inputError.store(false);
+    e.stallFrames.store(0);
+    AAudioStream* s = nullptr;
+    aaudio_result_t r = openInput(e, &s);
+    if (r != AAUDIO_OK) { LOGE("Eingang-Neustart fehlgeschlagen: %s", AAudio_convertResultToText(r)); return -1; }
+    r = AAudioStream_requestStart(s);
+    if (r != AAUDIO_OK) { AAudioStream_close(s); return -1; }
+    e.in = s;
+    e.inBurst = AAudioStream_getFramesPerBurst(s);
+    e.inCh.store(std::min(AAudioStream_getChannelCount(s), kMaxIn));
+    e.drain.store(4);
+    e.inLive.store(s);
+    LOGI("Eingang neu gestartet");
+    return 0;
+}
+
+int startLocked(Engine& e, const OpenCfg& cfg) {
     stopLocked(e);
+    e.cfg = cfg;
     e.disconnected.store(false);
     e.inputError.store(false);
     e.stallFrames.store(0);
@@ -130,79 +241,47 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk)
     r = AAudio_createStreamBuilder(&b);
     if (r != AAUDIO_OK) return fail(e, "Builder", r);
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setPerformanceMode(
+        b, cfg.lowLatency ? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY : AAUDIO_PERFORMANCE_MODE_NONE);
     AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
-    if (outDevice > 0) AAudioStreamBuilder_setDeviceId(b, outDevice);
+    if (cfg.outDevice > 0) AAudioStreamBuilder_setDeviceId(b, cfg.outDevice);
     AAudioStreamBuilder_setDataCallback(b, onAudio, &e);
     AAudioStreamBuilder_setErrorCallback(b, onError, &e);
     r = AAudioStreamBuilder_openStream(b, &e.out);
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) return fail(e, "Ausgang", r);
-
-    const int sr = AAudioStream_getSampleRate(e.out);
-    const int outBurst = AAudioStream_getFramesPerBurst(e.out);
-    e.outCh = AAudioStream_getChannelCount(e.out);
-    AAudioStream_setBufferSizeInFrames(e.out, outBurst * 2);
-
-    // ---- Eingang (gleiche Abtastrate wie der Ausgang) ----
-    // Android 10+: VOICE_PERFORMANCE (ohne Echo-Unterdrückung/AGC, geringe Latenz).
-    // Android 9: VOICE_RECOGNITION (ebenfalls ohne AGC). Klappt das nicht: ohne Preset.
-    const int presets[2] = {sdk >= 29 ? AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE
-                                      : AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, 0};
-    // Möglichst alle Kanäle des Interface öffnen (max. 8); klappt das nicht: 2, dann 1.
-    int chTry[3] = {std::min(std::max(inChannels, 1), 8), 2, 1};
-    r = AAUDIO_ERROR_INTERNAL;
-    for (int ci = 0; ci < 3 && r != AAUDIO_OK; ci++) {
-        if (ci > 0 && chTry[ci] >= chTry[0]) continue;          // nur kleinere Kanalzahlen nachprobieren
-        if (ci == 2 && chTry[1] >= chTry[0]) { if (chTry[0] <= 1) continue; }
-        for (int attempt = 0; attempt < 2 && r != AAUDIO_OK; attempt++) {
-            b = nullptr;
-            r = AAudio_createStreamBuilder(&b);
-            if (r != AAUDIO_OK) return fail(e, "Builder", r);
-            AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
-            AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-            AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
-            AAudioStreamBuilder_setSampleRate(b, sr);
-            AAudioStreamBuilder_setChannelCount(b, chTry[ci]);
-            if (presets[attempt] != 0) AAudioStreamBuilder_setInputPreset(b, presets[attempt]);
-            if (inDevice > 0) AAudioStreamBuilder_setDeviceId(b, inDevice);
-            AAudioStreamBuilder_setErrorCallback(b, onError, &e);
-            r = AAudioStreamBuilder_openStream(b, &e.in);
-            AAudioStreamBuilder_delete(b);
-            if (r != AAUDIO_OK) {
-                LOGE("Eingang %d Kanäle, Versuch %d: %s", chTry[ci], attempt + 1, AAudio_convertResultToText(r));
-                e.in = nullptr;
-            }
-        }
-    }
-    if (r != AAUDIO_OK) return fail(e, "Eingang", r);
-    if (AAudioStream_getFormat(e.in) != AAUDIO_FORMAT_PCM_FLOAT ||
-        AAudioStream_getFormat(e.out) != AAUDIO_FORMAT_PCM_FLOAT)
+    if (AAudioStream_getFormat(e.out) != AAUDIO_FORMAT_PCM_FLOAT)
         return fail(e, "Format", AAUDIO_ERROR_INVALID_FORMAT);
 
-    e.inCh = AAudioStream_getChannelCount(e.in);
-    const int inBurst = AAudioStream_getFramesPerBurst(e.in);
-    e.buf.assign((size_t)kChunk * (size_t)std::max(e.inCh, 1), 0.0f);
-    e.maxBacklog = std::max<int64_t>(sr / 50, 4LL * std::max(inBurst, outBurst));
-    e.drain = 20;
-    e.sampleRate = sr;
-    e.proc.prepare((float)sr);
+    e.sampleRate = AAudioStream_getSampleRate(e.out);
+    e.outBurst = AAudioStream_getFramesPerBurst(e.out);
+    e.outCh = AAudioStream_getChannelCount(e.out);
+    AAudioStream_setBufferSizeInFrames(e.out, e.outBurst * (cfg.lowLatency ? 2 : 4));
+    LOGI("Ausgang geöffnet: Gerät %d, %d Hz, %d Kanäle", AAudioStream_getDeviceId(e.out),
+         e.sampleRate, e.outCh);
+
+    // ---- Eingang ----
+    r = openInput(e, &e.in);
+    if (r != AAUDIO_OK) return fail(e, "Eingang", r);
+    e.inCh.store(std::min(AAudioStream_getChannelCount(e.in), kMaxIn));
+    e.inBurst = AAudioStream_getFramesPerBurst(e.in);
+    e.buf.assign((size_t)kChunk * kMaxIn, 0.0f);       // fest für max. Kanalzahl: nie neu anlegen
+    e.maxBacklog = std::max<int64_t>(e.sampleRate / 50, 4LL * std::max(e.inBurst, e.outBurst));
+    e.drain.store(20);
+    e.proc.prepare((float)e.sampleRate);
 
     r = AAudioStream_requestStart(e.in);
     if (r != AAUDIO_OK) return fail(e, "Start Eingang", r);
+    e.inLive.store(e.in);
     r = AAudioStream_requestStart(e.out);
     if (r != AAUDIO_OK) return fail(e, "Start Ausgang", r);
 
-    char txt[160];
-    snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Puffer %d/%d Frames",
-             sr, e.inCh, inBurst, outBurst);
-    e.info = txt;
+    updateInfo(e);
     e.running.store(true);
-    LOGI("%s", txt);
+    LOGI("%s", e.info.c_str());
     return 0;
 }
 
@@ -211,9 +290,23 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk)
 extern "C" {
 
 JNIEXPORT jint JNICALL
-Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh, jint sdk) {
+Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh,
+                                             jint sdk, jint preset, jboolean lowLatency) {
     std::lock_guard<std::mutex> g(gEngine.lock);
-    return startLocked(gEngine, inDev, outDev, inCh, sdk);
+    OpenCfg c;
+    c.inDevice = inDev; c.outDevice = outDev; c.inChannels = inCh; c.sdk = sdk;
+    c.preset = preset; c.lowLatency = lowLatency == JNI_TRUE;
+    return startLocked(gEngine, c);
+}
+
+// Nur den Eingang neu öffnen (Ausgang läuft weiter). 0 = ok
+JNIEXPORT jint JNICALL
+Java_de_essound_goldkehle_NativeEngine_restartInput(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    if (!gEngine.running.load()) return -1;
+    int r = restartInputLocked(gEngine);
+    if (r == 0) updateInfo(gEngine);
+    return r;
 }
 
 JNIEXPORT void JNICALL
@@ -245,19 +338,19 @@ Java_de_essound_goldkehle_NativeEngine_readPitch(JNIEnv*, jobject) {
     return gEngine.proc.readPitch();
 }
 
-// 0 = Eingang ok, 1 = seit über 2 s kein Signal (hängt/stummgeschaltet), 2 = Eingang-Fehler
+// 0 = Eingang ok, 1 = seit über 0,3 s exakt kein Signal (hängt/stummgeschaltet), 2 = Eingang-Fehler
 JNIEXPORT jint JNICALL
 Java_de_essound_goldkehle_NativeEngine_inputState(JNIEnv*, jobject) {
     if (!gEngine.running.load()) return 0;
     if (gEngine.inputError.load()) return 2;
-    if (gEngine.stallFrames.load() > 2LL * gEngine.sampleRate) return 1;
+    if (gEngine.stallFrames.load() > (int64_t)gEngine.sampleRate * 3 / 10) return 1;
     return 0;
 }
 
 // Anzahl der tatsächlich geöffneten Eingangskanäle (0 = gestoppt)
 JNIEXPORT jint JNICALL
 Java_de_essound_goldkehle_NativeEngine_inputChannels(JNIEnv*, jobject) {
-    return gEngine.running.load() ? gEngine.inCh : 0;
+    return gEngine.running.load() ? gEngine.inCh.load() : 0;
 }
 
 // Pegel je Eingangskanal (Peak seit dem letzten Aufruf), bis zu 8 Kanäle
