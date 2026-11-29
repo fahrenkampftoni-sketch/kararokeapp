@@ -14,7 +14,8 @@ namespace kdsp {
 enum Param : int {
     P_GAIN1_DB = 0,
     P_GAIN2_DB,
-    P_INPUT_MODE,        // 0 = Kanal 1+2, 1 = nur Kanal 1, 2 = nur Kanal 2
+    P_SRC1,              // Eingangskanal des Interface für Mikrofon 1 (1..8, 0 = aus)
+    P_SRC2,              // Eingangskanal des Interface für Mikrofon 2 (1..8, 0 = aus)
     P_LOWCUT_HZ,         // < 20 = aus
     P_EQ_ON,
     P_EQ_LOW_DB,
@@ -37,16 +38,17 @@ enum Param : int {
     P_REVERB_MIX,        // 0..1
     P_MASTER_DB,
     P_MUTE,
+    P_TEST_TONE,         // 1 = Testton (440 Hz, -20 dBFS) auf den Ausgang, unabhängig von Stumm/Master
     P_COUNT
 };
 
 static const float kDefaults[P_COUNT] = {
-    0, 0, 0, 80,
+    0, 0, 1, 2, 80,
     1, 0, 0, 1000, 0,
     1, -18, 3, 10, 150, 0,
     0, 300, 0.3f, 0.25f,
     1, 0.6f, 0.5f, 0.25f,
-    0, 0};
+    0, 0, 0};
 
 inline float dbToLin(float db) { return std::pow(10.0f, db * 0.05f); }
 
@@ -275,9 +277,14 @@ class Processor {
 public:
     std::atomic<float> params[P_COUNT];
     std::atomic<float> meterIn{0}, meterOut{0}, meterGr{0};
+    static const int kMaxCh = 8;
+    std::atomic<float> chMeter[kMaxCh];                 // Pegel je Eingangskanal (roh)
     PitchTap tap;
 
-    Processor() { for (int i = 0; i < P_COUNT; i++) params[i].store(kDefaults[i]); }
+    Processor() {
+        for (int i = 0; i < P_COUNT; i++) params[i].store(kDefaults[i]);
+        for (int c = 0; c < kMaxCh; c++) chMeter[c].store(0);
+    }
 
     void setParam(int id, float v) { if (id >= 0 && id < P_COUNT) params[id].store(v); }
 
@@ -300,11 +307,23 @@ public:
         for (int i = 0; i < P_COUNT; i++) p[i] = params[i].load(std::memory_order_relaxed);
         updateCoefs(p);
 
-        int mode = (int)(p[P_INPUT_MODE] + 0.5f);
-        if (inCh < 2 && mode == 2) mode = 1;
-        const float tg1 = (mode == 2) ? 0.0f : dbToLin(p[P_GAIN1_DB]);
-        const float tg2 = (mode == 1 || inCh < 2) ? 0.0f : dbToLin(p[P_GAIN2_DB]);
+        int src1 = (int)(p[P_SRC1] + 0.5f), src2 = (int)(p[P_SRC2] + 0.5f);
+        if (src1 < 0 || src1 > inCh) src1 = 0;
+        if (src2 < 0 || src2 > inCh) src2 = 0;
+        const int idx1 = src1 > 0 ? src1 - 1 : 0, idx2 = src2 > 0 ? src2 - 1 : 0;
+        const float tg1 = src1 ? dbToLin(p[P_GAIN1_DB]) : 0.0f;
+        const float tg2 = src2 ? dbToLin(p[P_GAIN2_DB]) : 0.0f;
+
+        // Rohpegel je Eingangskanal (zum Zuordnen der Eingänge)
+        const int nm = std::min(inCh, (int)kMaxCh);
+        for (int c = 0; c < nm; c++) {
+            float pk = 0;
+            for (int i = 0; i < frames; i++) pk = std::max(pk, std::fabs(in[i * inCh + c]));
+            if (pk > chMeter[c].load(std::memory_order_relaxed)) chMeter[c].store(pk, std::memory_order_relaxed);
+        }
         const float tMaster = p[P_MUTE] > 0.5f ? 0.0f : dbToLin(p[P_MASTER_DB]);
+        const float tTone = p[P_TEST_TONE] > 0.5f ? 0.1f : 0.0f;
+        const double toneInc = 2.0 * M_PI * 440.0 / sr;
         const bool dOn = p[P_DELAY_ON] > 0.5f, rOn = p[P_REVERB_ON] > 0.5f;
         const float tdSend = dOn ? 1.0f : 0.0f, tdMix = dOn ? p[P_DELAY_MIX] : 0.0f;
         const float trSend = rOn ? 1.0f : 0.0f, trMix = rOn ? p[P_REVERB_MIX] : 0.0f;
@@ -320,8 +339,7 @@ public:
             dSend += k * (tdSend - dSend); dMix += k * (tdMix - dMix);
             rSend += k * (trSend - rSend); rMix += k * (trMix - rMix);
 
-            float x = in[i * inCh] * g1;
-            if (inCh > 1) x += in[i * inCh + 1] * g2;
+            float x = in[i * inCh + idx1] * g1 + in[i * inCh + idx2] * g2;
             if (!(x == x)) x = 0;                       // NaN-Schutz
             pkIn = std::max(pkIn, std::fabs(x));
 
@@ -335,8 +353,15 @@ public:
             float wl, wr;
             reverb.process((x + d) * rSend, rSize, rDamp, wl, wr);
 
-            float l = softClip((x + d + wl * rMix) * master);
-            float r = softClip((x + d + wr * rMix) * master);
+            tone += k * (tTone - tone);
+            float t = 0;
+            if (tone > 1e-5f) {
+                t = tone * (float)std::sin(tonePhase);
+                tonePhase += toneInc;
+                if (tonePhase > 2.0 * M_PI) tonePhase -= 2.0 * M_PI;
+            }
+            float l = softClip((x + d + wl * rMix) * master + t);
+            float r = softClip((x + d + wr * rMix) * master + t);
             pkOut = std::max(pkOut, std::max(std::fabs(l), std::fabs(r)));
 
             float* o = out + i * outCh;
@@ -370,7 +395,8 @@ private:
     Compressor comp;
     Delay delay;
     Reverb reverb;
-    float g1 = 0, g2 = 0, master = 0, dSend = 0, dMix = 0, rSend = 0, rMix = 0;
+    float g1 = 0, g2 = 0, master = 0, dSend = 0, dMix = 0, rSend = 0, rMix = 0, tone = 0;
+    double tonePhase = 0;
 
     static bool changed(float a, float b) { return !(a == b); }   // true auch bei NaN
 

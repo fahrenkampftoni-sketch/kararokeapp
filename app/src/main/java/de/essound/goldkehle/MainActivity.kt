@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.log10
 import kotlin.math.max
 
@@ -106,7 +107,10 @@ private fun typeName(type: Int): String = when (type) {
     AudioDeviceInfo.TYPE_USB_HEADSET -> "USB-Headset"
     AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth"
     AudioDeviceInfo.TYPE_HDMI -> "HDMI"
-    AudioDeviceInfo.TYPE_LINE_ANALOG -> "Line"
+    AudioDeviceInfo.TYPE_LINE_ANALOG -> "Analog-Ausgang (Line)"
+    AudioDeviceInfo.TYPE_AUX_LINE -> "Analog-Ausgang (AUX)"
+    AudioDeviceInfo.TYPE_LINE_DIGITAL -> "Digital (S/PDIF)"
+    AudioDeviceInfo.TYPE_HDMI_ARC -> "HDMI ARC"
     AudioDeviceInfo.TYPE_DOCK -> "Dock"
     else -> "Gerät Typ $type"
 }
@@ -120,13 +124,17 @@ private val hiddenTypes = setOf(
 )
 
 private fun listDevices(am: AudioManager, flag: Int): List<Dev> =
-    am.getDevices(flag).filter { it.type !in hiddenTypes }.map { d ->
+    am.getDevices(flag).filter { it.type !in hiddenTypes }.map { d -> rawDev(d) }.let { list ->
+        list.map { d -> if (list.count { it.label == d.label } > 1) d.copy(label = "${d.label} (#${d.id})") else d }
+    }
+
+private fun rawDev(d: AudioDeviceInfo): Dev = run {
         val product = d.productName?.toString().orEmpty()
         val builtin = d.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || d.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
         val label = if (builtin || product.isBlank()) typeName(d.type) else "${typeName(d.type)}: $product"
-        val ch = (d.channelCounts.maxOrNull() ?: 2).coerceIn(1, 2)
+        val ch = (d.channelCounts.maxOrNull() ?: 2).coerceIn(1, 8)
         Dev(d.id, label, d.type, ch)
-    }
+}
 
 @Composable
 private fun rememberDevices(flag: Int): List<Dev> {
@@ -158,9 +166,11 @@ private fun effectiveInput(list: List<Dev>, sel: Int): Int =
 private fun effectiveOutput(list: List<Dev>, sel: Int): Int {
     if (sel == 0 || list.any { it.id == sel }) return sel
     val order = listOf(
+        AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_AUX_LINE,
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_HDMI,
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC,
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_LINE_DIGITAL,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
     )
     for (t in order) list.firstOrNull { it.type == t }?.let { return it.id }
     return 0
@@ -216,12 +226,25 @@ private fun App() {
     var meterIn by remember { mutableFloatStateOf(0f) }
     var meterOut by remember { mutableFloatStateOf(0f) }
     var meterGr by remember { mutableFloatStateOf(0f) }
+    val chMeters = remember { androidx.compose.runtime.mutableStateListOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f) }
+    var openChannels by remember { mutableStateOf(0) }
+    var actualOut by remember { mutableStateOf(0) }
+    var actualIn by remember { mutableStateOf(0) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     LaunchedEffect(running) {
         val m = FloatArray(3)
+        val cm = FloatArray(8)
         if (!running) {
             meterIn = 0f; meterOut = 0f; meterGr = 0f
+            for (c in 0 until 8) chMeters[c] = 0f
+            openChannels = 0
         }
         while (running) {
+            openChannels = NativeEngine.inputChannels()
+            actualOut = NativeEngine.outputDeviceId()
+            actualIn = NativeEngine.inputDeviceId()
+            NativeEngine.readChannelMeters(cm)
+            for (c in 0 until 8) chMeters[c] = max(cm[c], chMeters[c] * 0.8f)
             NativeEngine.readMeters(m)
             meterIn = max(m[0], meterIn * 0.8f)
             meterOut = max(m[1], meterOut * 0.8f)
@@ -330,6 +353,35 @@ private fun App() {
                 outSel = it
                 if (running) startAudio(ctx, inId, it, inChannels)
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val inName = inputs.firstOrNull { it.id == actualIn }?.label
+                val outName = outputs.firstOrNull { it.id == actualOut }?.label
+                Text(
+                    if (running) "Läuft: ${inName ?: "?"}  →  ${outName ?: "Gerät #$actualOut"}"
+                    else "Ausgang mit Testton prüfen (vorher START)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (running && outId > 0 && actualOut > 0 && actualOut != outId) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    enabled = running && MicSettings[P.TEST_TONE] < 0.5f,
+                    onClick = {
+                        MicSettings.set(P.TEST_TONE, 1f)
+                        scope.launch {
+                            delay(1500)
+                            MicSettings.set(P.TEST_TONE, 0f)
+                        }
+                    }
+                ) { Text("Testton") }
+            }
+            if (running && outId > 0 && actualOut > 0 && actualOut != outId) {
+                Text(
+                    "Android hat den gewählten Ausgang nicht übernommen und spielt woanders ab.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             if (outDev?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
                 Text(
                     "Achtung: Über den Gerätelautsprecher kann es pfeifen (Rückkopplung), wenn das Mikrofon nah am Gerät ist.",
@@ -344,13 +396,24 @@ private fun App() {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Text("Mikrofon-Kanäle des Interface", style = MaterialTheme.typography.bodyMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("1 + 2", "nur 1", "nur 2").forEachIndexed { i, label ->
-                    val selected = MicSettings[P.INPUT_MODE].toInt() == i
-                    if (selected) Button(onClick = {}) { Text(label) }
-                    else OutlinedButton(onClick = { MicSettings.set(P.INPUT_MODE, i.toFloat()) }) { Text(label) }
-                }
+            // ---- Eingänge des Interface den Mikrofonen zuordnen
+            val channelCount = if (openChannels > 0) openChannels else inChannels
+            Text(
+                if (openChannels > 0) "Eingänge des Interface ($openChannels geöffnet)"
+                else "Eingänge des Interface (laut Gerät $inChannels)",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            for (c in 0 until channelCount.coerceAtMost(8)) {
+                Meter("In ${c + 1}", levelFraction(chMeters[c]), levelColor(chMeters[c]))
+            }
+            ChannelPicker("Mikrofon 1 – Eingang", P.SRC1, channelCount)
+            ChannelPicker("Mikrofon 2 – Eingang", P.SRC2, channelCount)
+            if (openChannels in 1 until inChannels) {
+                Text(
+                    "Das Gerät meldet $inChannels Eingänge, Android liefert aber nur $openChannels.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             ParamSlider("Mikrofon 1 – Gain", P.GAIN1, "dB", 1)
             ParamSlider("Mikrofon 2 – Gain", P.GAIN2, "dB", 1)
@@ -432,6 +495,29 @@ private fun ParamSlider(label: String, p: P, unit: String, decimals: Int, scale:
             Text("%.${decimals}f %s".format(v * scale, unit), style = MaterialTheme.typography.bodyMedium)
         }
         Slider(value = v, onValueChange = { MicSettings.set(p, it) }, valueRange = p.min..p.max)
+    }
+}
+
+@Composable
+private fun ChannelPicker(title: String, p: P, channels: Int) {
+    var expanded by remember { mutableStateOf(false) }
+    val v = MicSettings[p].toInt()
+    val label = when {
+        v == 0 -> "Aus"
+        v > channels -> "Eingang $v (nicht verfügbar)"
+        else -> "Eingang $v"
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Box {
+            OutlinedButton(onClick = { expanded = true }) { Text(label) }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                DropdownMenuItem(text = { Text("Aus") }, onClick = { expanded = false; MicSettings.set(p, 0f) })
+                for (c in 1..channels.coerceIn(1, 8)) {
+                    DropdownMenuItem(text = { Text("Eingang $c") }, onClick = { expanded = false; MicSettings.set(p, c.toFloat()) })
+                }
+            }
+        }
     }
 }
 

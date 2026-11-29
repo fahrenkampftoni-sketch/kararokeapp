@@ -86,6 +86,20 @@ int main() {
           for (int o = 0; o < N; o += 256) p.process(&in[o], 1, &out[2*o], 2, std::min(256, N - o));
           float noise = p.readPitch();
           CHECK(silent == 0 && noise == 0, "Stille und Rauschen -> kein Ton (%.1f / %.1f)", silent, noise); }
+        { // Kanalzuordnung: 4-Kanal-Eingang, Signal nur auf Kanal 3
+          Processor p; allOff(p); p.setParam(P_SRC1, 3); p.setParam(P_SRC2, 0); p.prepare(sr);
+          int N = (int)(sr * 0.5f); std::vector<float> in(N * 4, 0.f), out(N * 2);
+          for (int i = 0; i < N; i++) in[i * 4 + 2] = 0.25f * std::sin(2 * M_PI * 1000 * i / sr);
+          for (int o = 0; o < N; o += 256) p.process(&in[o * 4], 4, &out[2*o], 2, std::min(256, N - o));
+          double a = 0; for (int i = N / 2; i < N; i++) a += out[2*i] * out[2*i]; a = std::sqrt(a / (N / 2));
+          float m3 = p.chMeter[2].load(), m1 = p.chMeter[0].load();
+          Processor q; allOff(q); q.setParam(P_SRC1, 1); q.setParam(P_SRC2, 2); q.prepare(sr);
+          for (int o = 0; o < N; o += 256) q.process(&in[o * 4], 4, &out[2*o], 2, std::min(256, N - o));
+          double b = 0; for (int i = N / 2; i < N; i++) b += out[2*i] * out[2*i]; b = std::sqrt(b / (N / 2));
+          Processor r; allOff(r); r.setParam(P_SRC1, 5); r.prepare(sr);   // Kanal existiert nicht
+          for (int o = 0; o < N; o += 256) r.process(&in[o * 4], 4, &out[2*o], 2, std::min(256, N - o));
+          CHECK(std::fabs(a - 0.1768) < 0.003 && b < 1e-6 && out[2*(N-1)] == 0 && m3 > 0.24f && m1 == 0,
+                "Kanalzuordnung: Eingang 3 -> %.4f, Eingang 1+2 -> %.6f, Kanalpegel 3 = %.2f", a, b, m3); }
         { Processor p; p.setParam(P_MUTE, 1); p.prepare(sr);
           float r = rmsSine(p, 500, 0.5f, sr); CHECK(r < 1e-4f, "Mute -> Stille (rms %.6f)", r); }
         { Processor p; p.setParam(P_DELAY_ON, 1); p.prepare(sr);

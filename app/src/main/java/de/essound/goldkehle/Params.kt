@@ -18,6 +18,10 @@ object NativeEngine {
     external fun readMeters(out: FloatArray)
     external fun readPitch(): Float
     external fun inputState(): Int
+    external fun inputChannels(): Int
+    external fun outputDeviceId(): Int
+    external fun inputDeviceId(): Int
+    external fun readChannelMeters(out: FloatArray)
     external fun isDisconnected(): Boolean
     external fun info(): String
 }
@@ -29,7 +33,8 @@ object NativeEngine {
 enum class P(val def: Float, val min: Float, val max: Float) {
     GAIN1(0f, -20f, 30f),
     GAIN2(0f, -20f, 30f),
-    INPUT_MODE(0f, 0f, 2f),
+    SRC1(1f, 0f, 8f),
+    SRC2(2f, 0f, 8f),
     LOWCUT_HZ(80f, 0f, 300f),
     EQ_ON(1f, 0f, 1f),
     EQ_LOW(0f, -12f, 12f),
@@ -52,6 +57,7 @@ enum class P(val def: Float, val min: Float, val max: Float) {
     REVERB_MIX(0.25f, 0f, 1f),
     MASTER(0f, -40f, 12f),
     MUTE(0f, 0f, 1f),
+    TEST_TONE(0f, 0f, 1f),
 }
 
 /** Aktuelle Parameterwerte (Compose-State) + Speicherung in SharedPreferences. */
@@ -80,7 +86,7 @@ object MicSettings {
         loaded = true
         val sp = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // Stumm wird bewusst nicht wiederhergestellt
-        P.entries.forEach { p -> set(p, if (p == P.MUTE) 0f else sp.getFloat(p.name, p.def)) }
+        P.entries.forEach { p -> set(p, if (p == P.MUTE || p == P.TEST_TONE) 0f else sp.getFloat(p.name, p.def)) }
         overlay = sp.getBoolean("overlay", false)
         germanNames = sp.getBoolean("germanNames", true)
     }

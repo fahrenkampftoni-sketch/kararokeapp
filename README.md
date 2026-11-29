@@ -3,7 +3,8 @@
 Mikrofon(e) über ein USB-Audiointerface → EQ, Kompressor, Delay, Reverb → wählbarer Ausgang.
 
 ## Funktionen
-- Eingang wählbar (USB-Interface wird automatisch vorausgewählt), 2 Kanäle mit getrenntem Gain, Modus „1 + 2 / nur 1 / nur 2"
+- Eingang wählbar (USB-Interface wird automatisch vorausgewählt), bis zu 8 Eingangskanäle mit Pegelanzeige;
+  Mikrofon 1 und 2 lassen sich frei einem Eingang des Interface zuordnen, jeweils mit eigenem Gain
 - Ausgang wählbar (Gerätelautsprecher, Kopfhörer, Bluetooth, HDMI, USB …)
 - Low-Cut, 3-Band-EQ (Bässe / Mitten mit wählbarer Frequenz / Höhen)
 - Kompressor (Threshold, Ratio, Attack, Release, Make-up) mit Anzeige der Pegelreduktion

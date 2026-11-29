@@ -152,23 +152,32 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk)
     // Android 9: VOICE_RECOGNITION (ebenfalls ohne AGC). Klappt das nicht: ohne Preset.
     const int presets[2] = {sdk >= 29 ? AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE
                                       : AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, 0};
+    // Möglichst alle Kanäle des Interface öffnen (max. 8); klappt das nicht: 2, dann 1.
+    int chTry[3] = {std::min(std::max(inChannels, 1), 8), 2, 1};
     r = AAUDIO_ERROR_INTERNAL;
-    for (int attempt = 0; attempt < 2 && r != AAUDIO_OK; attempt++) {
-        b = nullptr;
-        r = AAudio_createStreamBuilder(&b);
-        if (r != AAUDIO_OK) return fail(e, "Builder", r);
-        AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
-        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-        AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-        AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
-        AAudioStreamBuilder_setSampleRate(b, sr);
-        AAudioStreamBuilder_setChannelCount(b, inChannels >= 2 ? 2 : 1);
-        if (presets[attempt] != 0) AAudioStreamBuilder_setInputPreset(b, presets[attempt]);
-        if (inDevice > 0) AAudioStreamBuilder_setDeviceId(b, inDevice);
-        AAudioStreamBuilder_setErrorCallback(b, onError, &e);
-        r = AAudioStreamBuilder_openStream(b, &e.in);
-        AAudioStreamBuilder_delete(b);
-        if (r != AAUDIO_OK) { LOGE("Eingang (Versuch %d): %s", attempt + 1, AAudio_convertResultToText(r)); e.in = nullptr; }
+    for (int ci = 0; ci < 3 && r != AAUDIO_OK; ci++) {
+        if (ci > 0 && chTry[ci] >= chTry[0]) continue;          // nur kleinere Kanalzahlen nachprobieren
+        if (ci == 2 && chTry[1] >= chTry[0]) { if (chTry[0] <= 1) continue; }
+        for (int attempt = 0; attempt < 2 && r != AAUDIO_OK; attempt++) {
+            b = nullptr;
+            r = AAudio_createStreamBuilder(&b);
+            if (r != AAUDIO_OK) return fail(e, "Builder", r);
+            AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+            AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+            AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+            AAudioStreamBuilder_setSampleRate(b, sr);
+            AAudioStreamBuilder_setChannelCount(b, chTry[ci]);
+            if (presets[attempt] != 0) AAudioStreamBuilder_setInputPreset(b, presets[attempt]);
+            if (inDevice > 0) AAudioStreamBuilder_setDeviceId(b, inDevice);
+            AAudioStreamBuilder_setErrorCallback(b, onError, &e);
+            r = AAudioStreamBuilder_openStream(b, &e.in);
+            AAudioStreamBuilder_delete(b);
+            if (r != AAUDIO_OK) {
+                LOGE("Eingang %d Kanäle, Versuch %d: %s", chTry[ci], attempt + 1, AAudio_convertResultToText(r));
+                e.in = nullptr;
+            }
+        }
     }
     if (r != AAUDIO_OK) return fail(e, "Eingang", r);
     if (AAudioStream_getFormat(e.in) != AAUDIO_FORMAT_PCM_FLOAT ||
@@ -189,7 +198,7 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels, int sdk)
     if (r != AAUDIO_OK) return fail(e, "Start Ausgang", r);
 
     char txt[160];
-    snprintf(txt, sizeof(txt), "%d Hz · Eingang %d Kanal/Kanäle · Puffer %d/%d Frames",
+    snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Puffer %d/%d Frames",
              sr, e.inCh, inBurst, outBurst);
     e.info = txt;
     e.running.store(true);
@@ -243,6 +252,36 @@ Java_de_essound_goldkehle_NativeEngine_inputState(JNIEnv*, jobject) {
     if (gEngine.inputError.load()) return 2;
     if (gEngine.stallFrames.load() > 2LL * gEngine.sampleRate) return 1;
     return 0;
+}
+
+// Anzahl der tatsächlich geöffneten Eingangskanäle (0 = gestoppt)
+JNIEXPORT jint JNICALL
+Java_de_essound_goldkehle_NativeEngine_inputChannels(JNIEnv*, jobject) {
+    return gEngine.running.load() ? gEngine.inCh : 0;
+}
+
+// Pegel je Eingangskanal (Peak seit dem letzten Aufruf), bis zu 8 Kanäle
+JNIEXPORT void JNICALL
+Java_de_essound_goldkehle_NativeEngine_readChannelMeters(JNIEnv* env, jobject, jfloatArray arr) {
+    if (!arr) return;
+    const int n = std::min((int)env->GetArrayLength(arr), (int)kdsp::Processor::kMaxCh);
+    jfloat v[kdsp::Processor::kMaxCh];
+    for (int c = 0; c < n; c++) v[c] = gEngine.proc.chMeter[c].exchange(0.0f);
+    env->SetFloatArrayRegion(arr, 0, n, v);
+}
+
+// ID des Geräts, auf dem der Ausgang tatsächlich läuft (0 = gestoppt/unbekannt)
+JNIEXPORT jint JNICALL
+Java_de_essound_goldkehle_NativeEngine_outputDeviceId(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    return gEngine.out ? AAudioStream_getDeviceId(gEngine.out) : 0;
+}
+
+// ID des Geräts, auf dem der Eingang tatsächlich läuft (0 = gestoppt/unbekannt)
+JNIEXPORT jint JNICALL
+Java_de_essound_goldkehle_NativeEngine_inputDeviceId(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    return gEngine.in ? AAudioStream_getDeviceId(gEngine.in) : 0;
 }
 
 JNIEXPORT jboolean JNICALL
