@@ -207,7 +207,22 @@ private fun App() {
     val outDev = outputs.firstOrNull { it.id == outId }
 
     val running = EngineState.running
-    val start = { startAudio(ctx, inId, outId, inChannels) }
+    val usbDirect = MicSettings.usbDirect
+    val start: () -> Unit = {
+        if (usbDirect) {
+            val dev = UsbDirect.find(ctx)
+            if (dev == null) {
+                EngineState.message = "Kein USB-Audiointerface gefunden. Ist es angesteckt?"
+            } else {
+                UsbDirect.requestPermission(ctx, dev) { ok ->
+                    if (ok) startAudio(ctx, AudioService.IN_USB_DIRECT, outId, 8)
+                    else EngineState.message = "Ohne USB-Berechtigung kann der eigene Treiber das Interface nicht nutzen."
+                }
+            }
+        } else {
+            startAudio(ctx, inId, outId, inChannels)
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -339,16 +354,45 @@ private fun App() {
 
         // ---- Ein-/Ausgang
         Section("Ein- / Ausgang") {
-            DevicePicker("Eingang (Mikrofon)", inputs, inId) {
-                inSel = it
-                if (running) startAudio(ctx, it, outId, (inputs.firstOrNull { d -> d.id == it }?.channels ?: 2).let { c -> if (MicSettings.only2ch) c.coerceAtMost(2) else c })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("USB-Interface direkt (eigener Treiber)", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Android gibt das Interface frei – andere Apps wie YouTube spielen dann über die normalen Ausgänge des Geräts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = usbDirect, onCheckedChange = {
+                    MicSettings.usbDirect = it
+                    MicSettings.save(ctx)
+                    if (running) {
+                        stopAudio(ctx)
+                        if (!it) EngineState.message = "Für die Rückgabe an Android das Interface einmal ab- und wieder anstecken."
+                    }
+                })
+            }
+            if (usbDirect) {
+                val name = UsbDirect.openName ?: UsbDirect.find(ctx)?.let { UsbDirect.label(it) }
+                Text(
+                    "Eingang: " + (name ?: "kein USB-Audiointerface gefunden"),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            } else {
+                DevicePicker("Eingang (Mikrofon)", inputs, inId) {
+                    inSel = it
+                    if (running) startAudio(ctx, it, outId, (inputs.firstOrNull { d -> d.id == it }?.channels ?: 2).let { c -> if (MicSettings.only2ch) c.coerceAtMost(2) else c })
+                }
             }
             DevicePicker("Ausgang", outputs, outId) {
                 outSel = it
-                if (running) startAudio(ctx, inId, it, inChannels)
+                if (running) {
+                    if (usbDirect) startAudio(ctx, AudioService.IN_USB_DIRECT, it, 8)
+                    else startAudio(ctx, inId, it, inChannels)
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val inName = inputs.firstOrNull { it.id == actualIn }?.label
+                val inName = if (actualIn == AudioService.IN_USB_DIRECT) "USB direkt" else inputs.firstOrNull { it.id == actualIn }?.label
                 val outName = outputs.firstOrNull { it.id == actualOut }?.label
                 Text(
                     if (running) "Läuft: ${inName ?: "?"}  →  ${outName ?: "Gerät #$actualOut"}"
@@ -423,7 +467,12 @@ private fun App() {
 
         // ---- Erweitert: Aufnahme-Einstellungen (wirken beim nächsten Start, laufend = Neustart)
         Section("Erweitert (Aufnahme)") {
-            val restart = { if (running) startAudio(ctx, inId, outId, if (MicSettings.only2ch) devChannels.coerceAtMost(2) else devChannels) }
+            val restart = {
+                if (running) {
+                    if (usbDirect) startAudio(ctx, AudioService.IN_USB_DIRECT, outId, 8)
+                    else startAudio(ctx, inId, outId, if (MicSettings.only2ch) devChannels.coerceAtMost(2) else devChannels)
+                }
+            }
             PresetPicker(MicSettings.inputPreset) {
                 MicSettings.inputPreset = it
                 MicSettings.save(ctx)
@@ -442,7 +491,7 @@ private fun App() {
                 Switch(checked = MicSettings.only2ch, onCheckedChange = {
                     MicSettings.only2ch = it
                     MicSettings.save(ctx)
-                    if (running) startAudio(ctx, inId, outId, if (it) devChannels.coerceAtMost(2) else devChannels)
+                    if (running && !usbDirect) startAudio(ctx, inId, outId, if (it) devChannels.coerceAtMost(2) else devChannels)
                 })
             }
             Text(

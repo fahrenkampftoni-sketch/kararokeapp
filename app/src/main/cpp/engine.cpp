@@ -16,15 +16,20 @@
 #include <string>
 #include <vector>
 
-#include "dsp.h"
-
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Goldkehle", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Goldkehle", __VA_ARGS__)
+#define UAC_LOGI LOGI
+#define UAC_LOGE LOGE
+
+#include "dsp.h"
+#include "usb_uac.h"
 
 namespace {
 
 const int kChunk = 1024;   // max. Frames pro Verarbeitungsblock
 const int kMaxIn = 8;      // max. Eingangskanäle
+
+const int kUsbDirect = -1;  // inDevice-Wert für den eigenen USB-Treiber
 
 struct OpenCfg {
     int inDevice = 0, outDevice = 0, inChannels = 2, sdk = 28;
@@ -52,6 +57,12 @@ struct Engine {
     int outBurst = 192, inBurst = 192;
     OpenCfg cfg;
     std::string info = "gestoppt";
+
+    // Eigener USB-Treiber
+    uac::Capture usb;
+    std::atomic<bool> usbLive{false};          // Callback darf aus dem USB-Ring lesen
+    bool usbPrimed = false;                    // nur Audio-Thread
+    int64_t usbTarget = 960;                   // Ziel-Füllstand des Rings in Frames
 };
 
 Engine gEngine;
@@ -63,8 +74,38 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
     const int outCh = e->outCh;
 
     e->cbBusy.store(1);
-    AAudioStream* in = e->inLive.load();
+    const bool usb = e->usbLive.load();
+    AAudioStream* in = usb ? nullptr : e->inLive.load();
     const int inCh = e->inCh.load();
+
+    if (usb) {
+        // Eigener USB-Treiber: aus dem Ringpuffer lesen. Der Füllstand wird auf usbTarget
+        // gehalten (Interface und Ausgang haben getrennte Uhren).
+        int done = 0;
+        while (done < numFrames) {
+            const int n = std::min(numFrames - done, kChunk);
+            int got = 0;
+            int64_t avail = e->usb.available();
+            if (!e->usbPrimed && avail >= e->usbTarget) e->usbPrimed = true;
+            if (e->usbPrimed) {
+                if (avail > e->usbTarget + 2 * n + 1024) {
+                    e->usb.skip(avail - e->usbTarget);          // Interface läuft voraus
+                    avail = e->usbTarget;
+                }
+                if (avail >= n) { e->usb.read(buf, n); got = n; }
+                else e->usbPrimed = false;                    // Interface hinkt hinterher: neu füllen
+            }
+            bool live = false;
+            for (int i = 0, m = got * inCh; i < m; i++) if (buf[i] != 0.0f) { live = true; break; }
+            if (live) e->stallFrames.store(0, std::memory_order_relaxed);
+            else e->stallFrames.fetch_add(n, std::memory_order_relaxed);
+            if (got < n) memset(buf + got * inCh, 0, sizeof(float) * (size_t)(n - got) * (size_t)inCh);
+            e->proc.process(buf, inCh, out + done * outCh, outCh, n);
+            done += n;
+        }
+        e->cbBusy.store(0);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
 
     if (in && e->drain.load(std::memory_order_relaxed) > 0) {
         // Direkt nach dem (Neu-)Start: aufgelaufene Eingangsdaten verwerfen -> minimale Latenz
@@ -133,6 +174,7 @@ void closeStream(AAudioStream*& s) {
 // Eingang für den Callback sperren und warten, bis kein Callback ihn mehr benutzt
 void detachInput(Engine& e) {
     e.inLive.store(nullptr);
+    e.usbLive.store(false);
     for (int i = 0; i < 400 && e.cbBusy.load(); i++) usleep(500);
 }
 
@@ -141,6 +183,7 @@ void stopLocked(Engine& e) {
     detachInput(e);
     closeStream(e.out);   // danach läuft kein Callback mehr
     closeStream(e.in);
+    e.usb.stop();
 }
 
 int fail(Engine& e, const char* what, aaudio_result_t r) {
@@ -201,15 +244,40 @@ aaudio_result_t openInput(Engine& e, AAudioStream** stream) {
 
 void updateInfo(Engine& e) {
     char txt[200];
-    snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Puffer %d/%d Frames%s",
-             e.sampleRate, e.inCh.load(), e.inBurst, e.outBurst,
+    snprintf(txt, sizeof(txt), "%d Hz · %s: %d Kanäle · Puffer %d/%d Frames%s",
+             e.sampleRate, e.cfg.inDevice == kUsbDirect ? "USB direkt" : "Eingang",
+             e.inCh.load(), e.inBurst, e.outBurst,
              e.cfg.lowLatency ? "" : " · normale Latenz");
     e.info = txt;
+}
+
+// USB-Aufnahme mit der Abtastrate des Ausgangs starten und für den Callback freigeben
+int startUsbLocked(Engine& e) {
+    std::string err;
+    e.inputError.store(false);
+    e.stallFrames.store(0);
+    if (!e.usb.start(e.sampleRate, err)) {
+        e.info = "USB-Treiber: " + err;
+        LOGE("%s", e.info.c_str());
+        return -1;
+    }
+    e.usb.error.store(false);
+    e.inCh.store(e.usb.channels());
+    e.inBurst = e.usb.framesPerUrb();
+    e.usbTarget = std::max<int64_t>(2LL * e.outBurst, 2LL * e.usb.framesPerUrb()) + e.usb.framesPerUrb();
+    e.usbPrimed = false;
+    e.usbLive.store(true);
+    return 0;
 }
 
 // Eingang neu starten, Ausgang läuft weiter
 int restartInputLocked(Engine& e) {
     if (!e.out) return -1;
+    if (e.cfg.inDevice == kUsbDirect) {
+        detachInput(e);
+        e.usb.stop();
+        return startUsbLocked(e);
+    }
     detachInput(e);
     closeStream(e.in);
     e.inputError.store(false);
@@ -263,19 +331,33 @@ int startLocked(Engine& e, const OpenCfg& cfg) {
     LOGI("Ausgang geöffnet: Gerät %d, %d Hz, %d Kanäle", AAudioStream_getDeviceId(e.out),
          e.sampleRate, e.outCh);
 
-    // ---- Eingang ----
-    r = openInput(e, &e.in);
-    if (r != AAUDIO_OK) return fail(e, "Eingang", r);
-    e.inCh.store(std::min(AAudioStream_getChannelCount(e.in), kMaxIn));
-    e.inBurst = AAudioStream_getFramesPerBurst(e.in);
     e.buf.assign((size_t)kChunk * kMaxIn, 0.0f);       // fest für max. Kanalzahl: nie neu anlegen
-    e.maxBacklog = std::max<int64_t>(e.sampleRate / 50, 4LL * std::max(e.inBurst, e.outBurst));
-    e.drain.store(20);
     e.proc.prepare((float)e.sampleRate);
 
-    r = AAudioStream_requestStart(e.in);
-    if (r != AAUDIO_OK) return fail(e, "Start Eingang", r);
-    e.inLive.store(e.in);
+    // ---- Eingang ----
+    if (cfg.inDevice == kUsbDirect) {
+        if (!e.usb.attached()) {
+            e.info = "USB-Treiber: kein Interface verbunden";
+            stopLocked(e);
+            return -1;
+        }
+        if (startUsbLocked(e) != 0) {
+            std::string keep = e.info;
+            stopLocked(e);
+            e.info = keep;
+            return -1;
+        }
+    } else {
+        r = openInput(e, &e.in);
+        if (r != AAUDIO_OK) return fail(e, "Eingang", r);
+        e.inCh.store(std::min(AAudioStream_getChannelCount(e.in), kMaxIn));
+        e.inBurst = AAudioStream_getFramesPerBurst(e.in);
+        e.maxBacklog = std::max<int64_t>(e.sampleRate / 50, 4LL * std::max(e.inBurst, e.outBurst));
+        e.drain.store(20);
+        r = AAudioStream_requestStart(e.in);
+        if (r != AAUDIO_OK) return fail(e, "Start Eingang", r);
+        e.inLive.store(e.in);
+    }
     r = AAudioStream_requestStart(e.out);
     if (r != AAUDIO_OK) return fail(e, "Start Ausgang", r);
 
@@ -297,6 +379,40 @@ Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint 
     c.inDevice = inDev; c.outDevice = outDev; c.inChannels = inCh; c.sdk = sdk;
     c.preset = preset; c.lowLatency = lowLatency == JNI_TRUE;
     return startLocked(gEngine, c);
+}
+
+// Eigenen USB-Treiber an ein bereits geöffnetes, beanspruchtes Gerät binden.
+// Rückgabe: Kanalzahl (> 0) oder -1 (Grund über info()).
+JNIEXPORT jint JNICALL
+Java_de_essound_goldkehle_NativeEngine_usbAttach(JNIEnv* env, jobject, jint fd, jbyteArray descriptors) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    stopLocked(gEngine);
+    if (!descriptors) return -1;
+    const int len = env->GetArrayLength(descriptors);
+    std::vector<uint8_t> d((size_t)len);
+    env->GetByteArrayRegion(descriptors, 0, len, reinterpret_cast<jbyte*>(d.data()));
+    std::string err;
+    if (!gEngine.usb.attach(fd, d.data(), len, err)) {
+        gEngine.info = "USB-Treiber: " + err;
+        LOGE("%s", gEngine.info.c_str());
+        return -1;
+    }
+    gEngine.info = gEngine.usb.describe();
+    return gEngine.usb.channels();
+}
+
+// USB-Treiber lösen (stoppt vorher die Engine)
+JNIEXPORT void JNICALL
+Java_de_essound_goldkehle_NativeEngine_usbDetach(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    stopLocked(gEngine);
+    gEngine.usb.detach();
+}
+
+JNIEXPORT jstring JNICALL
+Java_de_essound_goldkehle_NativeEngine_usbDescribe(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    return env->NewStringUTF(gEngine.usb.attached() ? gEngine.usb.describe().c_str() : "");
 }
 
 // Nur den Eingang neu öffnen (Ausgang läuft weiter). 0 = ok
@@ -342,7 +458,7 @@ Java_de_essound_goldkehle_NativeEngine_readPitch(JNIEnv*, jobject) {
 JNIEXPORT jint JNICALL
 Java_de_essound_goldkehle_NativeEngine_inputState(JNIEnv*, jobject) {
     if (!gEngine.running.load()) return 0;
-    if (gEngine.inputError.load()) return 2;
+    if (gEngine.inputError.load() || gEngine.usb.error.load()) return 2;
     if (gEngine.stallFrames.load() > (int64_t)gEngine.sampleRate * 3 / 10) return 1;
     return 0;
 }
@@ -374,6 +490,7 @@ Java_de_essound_goldkehle_NativeEngine_outputDeviceId(JNIEnv*, jobject) {
 JNIEXPORT jint JNICALL
 Java_de_essound_goldkehle_NativeEngine_inputDeviceId(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> g(gEngine.lock);
+    if (gEngine.cfg.inDevice == kUsbDirect && gEngine.running.load()) return kUsbDirect;
     return gEngine.in ? AAudioStream_getDeviceId(gEngine.in) : 0;
 }
 

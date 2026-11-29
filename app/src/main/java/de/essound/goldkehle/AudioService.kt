@@ -28,6 +28,8 @@ class AudioService : Service() {
         const val EXTRA_IN = "in"
         const val EXTRA_OUT = "out"
         const val EXTRA_CH = "ch"
+        /** EXTRA_IN-Wert für den eigenen USB-Treiber */
+        const val IN_USB_DIRECT = -1
         private const val CHANNEL = "audio"
         private const val NOTIFICATION_ID = 1
 
@@ -89,8 +91,13 @@ class AudioService : Service() {
                 }
                 if (!ok) {
                     var rc = startEngine(startIn, startOut)
-                    // Gerät hat nach dem Wiederanstecken evtl. eine neue ID: Systemstandard versuchen
-                    if (rc != 0) rc = startEngine(0, 0)
+                    if (rc != 0 && startIn == IN_USB_DIRECT) {
+                        // USB-Gerät neu übernehmen (z. B. nach Ab- und Anstecken)
+                        if (UsbDirect.open(this@AudioService) == null) rc = startEngine(IN_USB_DIRECT, startOut)
+                    } else if (rc != 0) {
+                        // Gerät hat nach dem Wiederanstecken evtl. eine neue ID: Systemstandard versuchen
+                        rc = startEngine(0, 0)
+                    }
                     if (rc != 0) {
                         EngineState.message = "Audio gestoppt, Neustart fehlgeschlagen (${NativeEngine.info()})"
                         stopSelf()
@@ -134,6 +141,17 @@ class AudioService : Service() {
         restartTimes.clear()
         inputReconnects = 0
         fullRestarts = 0
+        NativeEngine.stop()
+        if (startIn == IN_USB_DIRECT) {
+            val err = UsbDirect.open(this)
+            if (err != null) {
+                EngineState.message = "USB direkt: $err"
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        } else {
+            UsbDirect.close()     // Interface ggf. an Android zurückgeben
+        }
         val rc = startEngine(startIn, startOut)
         if (rc == 0) {
             showInfo()
@@ -154,6 +172,7 @@ class AudioService : Service() {
         removeOverlay()
         if (instance === this) instance = null
         NativeEngine.stop()
+        UsbDirect.close()
         EngineState.running = false
         EngineState.info = ""
         super.onDestroy()

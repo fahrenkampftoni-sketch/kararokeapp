@@ -16,6 +16,8 @@ jobs:
           java-version: 17
       - name: DSP-Test
         run: g++ -O2 -std=c++17 -Iapp/src/main/cpp hosttest/dsp_test.cpp -o dsp_test && ./dsp_test
+      - name: USB-Treiber-Test
+        run: g++ -O2 -std=c++17 -Iapp/src/main/cpp hosttest/usb_test.cpp -o usb_test -lpthread && ./usb_test
       - name: APK bauen
         run: chmod +x gradlew && ./gradlew --no-daemon assembleRelease
       - uses: actions/upload-artifact@v4

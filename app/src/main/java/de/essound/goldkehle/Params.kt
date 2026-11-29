@@ -18,6 +18,9 @@ object NativeEngine {
     ): Int
 
     external fun restartInput(): Int
+    external fun usbAttach(fd: Int, descriptors: ByteArray): Int
+    external fun usbDetach()
+    external fun usbDescribe(): String
     external fun stop()
     external fun setParam(id: Int, value: Float)
     external fun readMeters(out: FloatArray)
@@ -87,6 +90,9 @@ object MicSettings {
     /** Nur Eingänge 1 und 2 des Interface öffnen */
     var only2ch by mutableStateOf(false)
 
+    /** USB-Interface mit eigenem Treiber ansprechen (an Android vorbei) */
+    var usbDirect by mutableStateOf(false)
+
     operator fun get(p: P): Float = values[p.ordinal]
 
     fun set(p: P, v: Float) {
@@ -106,6 +112,7 @@ object MicSettings {
         inputPreset = sp.getInt("inputPreset", -1)
         lowLatency = sp.getBoolean("lowLatency", true)
         only2ch = sp.getBoolean("only2ch", false)
+        usbDirect = sp.getBoolean("usbDirect", false)
     }
 
     fun save(ctx: Context) {
@@ -116,6 +123,7 @@ object MicSettings {
         e.putInt("inputPreset", inputPreset)
         e.putBoolean("lowLatency", lowLatency)
         e.putBoolean("only2ch", only2ch)
+        e.putBoolean("usbDirect", usbDirect)
         e.apply()
     }
 
