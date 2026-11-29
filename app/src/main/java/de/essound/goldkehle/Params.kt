@@ -1,4 +1,4 @@
-package de.essound.karaokemic
+package de.essound.goldkehle
 
 import android.content.Context
 import androidx.compose.runtime.getValue
@@ -9,13 +9,14 @@ import androidx.compose.runtime.setValue
 /** JNI-Brücke zur C++-Engine (engine.cpp). */
 object NativeEngine {
     init {
-        System.loadLibrary("karaokemic")
+        System.loadLibrary("goldkehle")
     }
 
     external fun start(inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int): Int
     external fun stop()
     external fun setParam(id: Int, value: Float)
     external fun readMeters(out: FloatArray)
+    external fun readPitch(): Float
     external fun isDisconnected(): Boolean
     external fun info(): String
 }
@@ -54,10 +55,16 @@ enum class P(val def: Float, val min: Float, val max: Float) {
 
 /** Aktuelle Parameterwerte (Compose-State) + Speicherung in SharedPreferences. */
 object MicSettings {
-    private const val PREFS = "karaoke_mic"
+    private const val PREFS = "goldkehle"
     private var loaded = false
 
     val values = mutableStateListOf<Float>().apply { P.entries.forEach { add(it.def) } }
+
+    /** Tonhöhen-Overlay über anderen Apps anzeigen */
+    var overlay by mutableStateOf(false)
+
+    /** Deutsche Notennamen (H statt B) */
+    var germanNames by mutableStateOf(true)
 
     operator fun get(p: P): Float = values[p.ordinal]
 
@@ -73,11 +80,15 @@ object MicSettings {
         val sp = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // Stumm wird bewusst nicht wiederhergestellt
         P.entries.forEach { p -> set(p, if (p == P.MUTE) 0f else sp.getFloat(p.name, p.def)) }
+        overlay = sp.getBoolean("overlay", false)
+        germanNames = sp.getBoolean("germanNames", true)
     }
 
     fun save(ctx: Context) {
         val e = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
         P.entries.forEach { e.putFloat(it.name, values[it.ordinal]) }
+        e.putBoolean("overlay", overlay)
+        e.putBoolean("germanNames", germanNames)
         e.apply()
     }
 

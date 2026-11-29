@@ -1,4 +1,4 @@
-// Karaoke Mic – Audio-Engine (AAudio, Full-Duplex) + JNI
+// Goldkehle – Audio-Engine (AAudio, Full-Duplex) + JNI
 // Ausgang läuft per Callback, der Eingang wird darin nicht-blockierend gelesen.
 #include <aaudio/AAudio.h>
 #include <android/log.h>
@@ -14,8 +14,8 @@
 
 #include "dsp.h"
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "KaraokeMic", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "KaraokeMic", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Goldkehle", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Goldkehle", __VA_ARGS__)
 
 namespace {
 
@@ -31,6 +31,7 @@ struct Engine {
     int drain = 0;
     int64_t maxBacklog = 2048;
     std::atomic<bool> disconnected{false};
+    std::atomic<bool> running{false};
     std::string info = "gestoppt";
 };
 
@@ -90,6 +91,7 @@ void closeStream(AAudioStream*& s) {
 }
 
 void stopLocked(Engine& e) {
+    e.running.store(false);
     closeStream(e.out);   // zuerst den Ausgang: danach läuft kein Callback mehr
     closeStream(e.in);
 }
@@ -165,6 +167,7 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels) {
     snprintf(txt, sizeof(txt), "%d Hz · Eingang %d Kanal/Kanäle · Puffer %d/%d Frames",
              sr, e.inCh, inBurst, outBurst);
     e.info = txt;
+    e.running.store(true);
     LOGI("%s", txt);
     return 0;
 }
@@ -174,25 +177,25 @@ int startLocked(Engine& e, int inDevice, int outDevice, int inChannels) {
 extern "C" {
 
 JNIEXPORT jint JNICALL
-Java_de_essound_karaokemic_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh) {
+Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh) {
     std::lock_guard<std::mutex> g(gEngine.lock);
     return startLocked(gEngine, inDev, outDev, inCh);
 }
 
 JNIEXPORT void JNICALL
-Java_de_essound_karaokemic_NativeEngine_stop(JNIEnv*, jobject) {
+Java_de_essound_goldkehle_NativeEngine_stop(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> g(gEngine.lock);
     stopLocked(gEngine);
 }
 
 JNIEXPORT void JNICALL
-Java_de_essound_karaokemic_NativeEngine_setParam(JNIEnv*, jobject, jint id, jfloat value) {
+Java_de_essound_goldkehle_NativeEngine_setParam(JNIEnv*, jobject, jint id, jfloat value) {
     gEngine.proc.setParam(id, value);
 }
 
 // out[0] = Eingangspegel (Peak, linear), out[1] = Ausgangspegel, out[2] = Gain-Reduction in dB
 JNIEXPORT void JNICALL
-Java_de_essound_karaokemic_NativeEngine_readMeters(JNIEnv* env, jobject, jfloatArray arr) {
+Java_de_essound_goldkehle_NativeEngine_readMeters(JNIEnv* env, jobject, jfloatArray arr) {
     if (!arr || env->GetArrayLength(arr) < 3) return;
     jfloat v[3];
     v[0] = gEngine.proc.meterIn.exchange(0.0f);
@@ -201,13 +204,20 @@ Java_de_essound_karaokemic_NativeEngine_readMeters(JNIEnv* env, jobject, jfloatA
     env->SetFloatArrayRegion(arr, 0, 3, v);
 }
 
+// Tonhöhe der Stimme in Hz, 0 = kein Ton / Engine gestoppt
+JNIEXPORT jfloat JNICALL
+Java_de_essound_goldkehle_NativeEngine_readPitch(JNIEnv*, jobject) {
+    if (!gEngine.running.load()) return 0.0f;
+    return gEngine.proc.readPitch();
+}
+
 JNIEXPORT jboolean JNICALL
-Java_de_essound_karaokemic_NativeEngine_isDisconnected(JNIEnv*, jobject) {
+Java_de_essound_goldkehle_NativeEngine_isDisconnected(JNIEnv*, jobject) {
     return gEngine.disconnected.load() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
-Java_de_essound_karaokemic_NativeEngine_info(JNIEnv* env, jobject) {
+Java_de_essound_goldkehle_NativeEngine_info(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> g(gEngine.lock);
     return env->NewStringUTF(gEngine.info.c_str());
 }

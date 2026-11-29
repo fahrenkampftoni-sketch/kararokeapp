@@ -64,6 +64,28 @@ int main() {
           for (int o = 0; o < N; o += 256) { for (int i = 0; i < 512; i++) in[i] = (rand() / (float)RAND_MAX) * 2 - 1;
             p.process(in.data(), 2, out.data(), 2, 256); for (float v : out) { if (!(v == v)) nan = true; mx = std::max(mx, std::fabs(v)); } }
           CHECK(!nan && mx <= 1.0f, "Worst-Case stabil, Limiter haelt (max %.3f)", mx); }
+        { // Tonhöhenerkennung: obertonreicher Ton (Stimme-ähnlich) bei verschiedenen Frequenzen
+          double worst = 0; bool all = true;
+          for (float f : {82.41f, 110.f, 146.83f, 220.f, 329.63f, 440.f, 587.33f, 880.f, 1046.5f}) {
+            Processor p; allOff(p); p.prepare(sr);
+            int N = (int)(sr * 0.4f); std::vector<float> in(N), out(N * 2);
+            for (int i = 0; i < N; i++) { double ph = 2 * M_PI * f * i / sr;
+              in[i] = 0.2f * (std::sin(ph) + 0.6 * std::sin(2 * ph + 0.5) + 0.4 * std::sin(3 * ph + 1.1) + 0.2 * std::sin(4 * ph)); }
+            for (int o = 0; o < N; o += 256) p.process(&in[o], 1, &out[2*o], 2, std::min(256, N - o));
+            float hz = p.readPitch();
+            double cents = hz > 0 ? 1200 * std::log2(hz / f) : 9999;
+            if (std::fabs(cents) > 5) { all = false; printf("      %.2f Hz -> %.2f Hz (%.1f ct)\n", f, hz, cents); }
+            worst = std::max(worst, std::fabs(cents));
+          }
+          CHECK(all, "Tonhoehe 82-1047 Hz erkannt (max. Abweichung %.2f Cent)", worst); }
+        { Processor p; allOff(p); p.prepare(sr);
+          int N = (int)(sr * 0.4f); std::vector<float> in(N, 0.f), out(N * 2);
+          for (int o = 0; o < N; o += 256) p.process(&in[o], 1, &out[2*o], 2, std::min(256, N - o));
+          float silent = p.readPitch();
+          for (int i = 0; i < N; i++) in[i] = 0.3f * ((rand() / (float)RAND_MAX) * 2 - 1);
+          for (int o = 0; o < N; o += 256) p.process(&in[o], 1, &out[2*o], 2, std::min(256, N - o));
+          float noise = p.readPitch();
+          CHECK(silent == 0 && noise == 0, "Stille und Rauschen -> kein Ton (%.1f / %.1f)", silent, noise); }
         { Processor p; p.setParam(P_MUTE, 1); p.prepare(sr);
           float r = rmsSine(p, 500, 0.5f, sr); CHECK(r < 1e-4f, "Mute -> Stille (rms %.6f)", r); }
         { Processor p; p.setParam(P_DELAY_ON, 1); p.prepare(sr);

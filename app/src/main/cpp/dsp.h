@@ -1,10 +1,11 @@
-// Karaoke Mic – DSP-Kette (plattformunabhängig, header-only)
+// Goldkehle – DSP-Kette (plattformunabhängig, header-only)
 // Signalweg: Mic 1/2 Gain -> Low-Cut -> 3-Band-EQ -> Kompressor -> Delay -> Reverb -> Master -> Limiter
 #pragma once
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace kdsp {
@@ -199,6 +200,70 @@ struct Reverb {
     }
 };
 
+// ---------------------------------------------------------------- Tonhöhenerkennung
+
+// Ringpuffer: der Audio-Thread schreibt, die Anzeige liest (lock-frei, ein Schreiber)
+struct PitchTap {
+    static const uint32_t N = 16384;   // Zweierpotenz
+    float buf[N];
+    std::atomic<uint32_t> w{0};
+    PitchTap() { clear(); }
+    void clear() { for (uint32_t i = 0; i < N; i++) buf[i] = 0; }
+    inline void push(float x) {
+        uint32_t i = w.load(std::memory_order_relaxed);
+        buf[i & (N - 1)] = x;
+        w.store(i + 1, std::memory_order_relaxed);
+    }
+};
+
+// YIN-Algorithmus. x: n Samples bei Abtastrate sr. Rückgabe: Grundfrequenz in Hz, 0 = kein Ton.
+inline float detectPitch(const float* x, int n, float sr, float fmin = 65.0f, float fmax = 1200.0f) {
+    const int kMaxTau = 512;
+    int tauMax = std::min(std::min((int)(sr / fmin), n / 2), kMaxTau - 2);
+    int tauMin = std::max(2, (int)(sr / fmax));
+    if (tauMax <= tauMin + 2) return 0;
+    const int W = n - tauMax;
+
+    double mean = 0;
+    for (int i = 0; i < n; i++) mean += x[i];
+    mean /= n;
+    double energy = 0;
+    for (int i = 0; i < n; i++) { double v = x[i] - mean; energy += v * v; }
+    if (std::sqrt(energy / n) < 0.003) return 0;          // unter ca. -50 dBFS: Stille
+
+    float d[kMaxTau];
+    d[0] = 1;
+    double run = 0;
+    for (int tau = 1; tau <= tauMax; tau++) {
+        double sum = 0;
+        for (int j = 0; j < W; j++) { double df = (double)x[j] - (double)x[j + tau]; sum += df * df; }
+        run += sum;
+        d[tau] = run > 0 ? (float)(sum * tau / run) : 1.0f;
+    }
+    int best = -1;
+    for (int tau = tauMin; tau < tauMax; tau++) {
+        if (d[tau] < 0.15f) {
+            while (tau + 1 < tauMax && d[tau + 1] < d[tau]) tau++;
+            best = tau;
+            break;
+        }
+    }
+    if (best < 0) {                                       // kein klarer Treffer: globales Minimum
+        int g = tauMin;
+        for (int tau = tauMin; tau < tauMax; tau++) if (d[tau] < d[g]) g = tau;
+        if (d[g] > 0.3f) return 0;
+        best = g;
+    }
+    float t = (float)best;
+    if (best > 1 && best < tauMax) {                      // parabolische Interpolation
+        float a = d[best - 1], b = d[best], c = d[best + 1];
+        float den = a - 2 * b + c;
+        if (std::fabs(den) > 1e-9f) t += 0.5f * (a - c) / den;
+    }
+    float f = sr / t;
+    return (f >= fmin * 0.9f && f <= fmax * 1.1f) ? f : 0.0f;
+}
+
 inline float softClip(float x) {
     float a = std::fabs(x);
     if (a <= 0.7f) return x;
@@ -210,6 +275,7 @@ class Processor {
 public:
     std::atomic<float> params[P_COUNT];
     std::atomic<float> meterIn{0}, meterOut{0}, meterGr{0};
+    PitchTap tap;
 
     Processor() { for (int i = 0; i < P_COUNT; i++) params[i].store(kDefaults[i]); }
 
@@ -222,6 +288,7 @@ public:
         comp.env = 0;
         delay.prepare(sr);
         reverb.prepare(sr);
+        tap.clear();
         k = 1.0f - std::exp(-1.0f / (0.01f * sr));
         for (int i = 0; i < P_COUNT; i++) cache[i] = NAN;   // erzwingt Neuberechnung
         g1 = g2 = master = dSend = dMix = rSend = rMix = 0;
@@ -259,6 +326,7 @@ public:
             pkIn = std::max(pkIn, std::fabs(x));
 
             if (lowcut) x = hp.process(x);
+            tap.push(x);
             if (eqOn) x = hi.process(mid.process(lo.process(x)));
             if (compOn) { x = comp.process(x); minGr = std::min(minGr, comp.env); }
             else comp.env = 0;
@@ -278,6 +346,21 @@ public:
         if (pkIn > meterIn.load(std::memory_order_relaxed)) meterIn.store(pkIn, std::memory_order_relaxed);
         if (pkOut > meterOut.load(std::memory_order_relaxed)) meterOut.store(pkOut, std::memory_order_relaxed);
         if (minGr < meterGr.load(std::memory_order_relaxed)) meterGr.store(minGr, std::memory_order_relaxed);
+    }
+
+    // Aktuelle Tonhöhe der Stimme in Hz (0 = kein Ton). Nicht im Audio-Thread aufrufen.
+    float readPitch() {
+        const int n = 1536;
+        const int dec = std::max(1, (int)(sr / 22050.0f + 0.01f));   // auf ca. 22-24 kHz reduzieren
+        if ((uint32_t)(n * dec) >= PitchTap::N) return 0;
+        float x[n];
+        uint32_t pos = tap.w.load(std::memory_order_relaxed) - (uint32_t)(n * dec);
+        for (int i = 0; i < n; i++) {
+            float a = 0;
+            for (int k = 0; k < dec; k++) a += tap.buf[(pos++) & (PitchTap::N - 1)];
+            x[i] = a / (float)dec;
+        }
+        return detectPitch(x, n, sr / (float)dec);
     }
 
 private:

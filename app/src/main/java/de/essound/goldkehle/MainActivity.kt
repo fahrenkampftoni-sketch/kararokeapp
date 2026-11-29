@@ -1,4 +1,4 @@
-package de.essound.karaokemic
+package de.essound.goldkehle
 
 import android.Manifest
 import android.content.Context
@@ -8,7 +8,9 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -58,6 +60,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlin.math.log10
@@ -73,6 +76,12 @@ class MainActivity : ComponentActivity() {
                 Surface(modifier = Modifier.fillMaxSize()) { App() }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // z. B. nach Rückkehr aus den Berechtigungs-Einstellungen
+        AudioService.instance?.updateOverlay()
     }
 
     override fun onStop() {
@@ -229,7 +238,7 @@ private fun App() {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Karaoke Mic", style = MaterialTheme.typography.headlineSmall)
+        Text("Goldkehle", style = MaterialTheme.typography.headlineSmall)
 
         // ---- Start/Stopp + Pegel
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -262,6 +271,52 @@ private fun App() {
                 Meter("Ein", levelFraction(meterIn), levelColor(meterIn))
                 Meter("Aus", levelFraction(meterOut), levelColor(meterOut))
                 Meter("Komp", (-meterGr / 20f), Color(0xFFFFB74D))
+            }
+        }
+
+        // ---- Tonhöhe
+        Section("Tonhöhe") {
+            AndroidView(
+                factory = { PitchView(it, false) },
+                update = { it.germanNames = MicSettings.germanNames },
+                modifier = Modifier.fillMaxWidth().height(170.dp)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Overlay über anderen Apps (z. B. YouTube)", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = MicSettings.overlay,
+                    onCheckedChange = { on ->
+                        MicSettings.overlay = on
+                        if (on && !Settings.canDrawOverlays(ctx)) {
+                            try {
+                                ctx.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:" + ctx.packageName)
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                EngineState.message = "Bitte in den Android-Einstellungen „Über anderen Apps einblenden“ erlauben."
+                            }
+                        }
+                        AudioService.instance?.updateOverlay()
+                    }
+                )
+            }
+            Text(
+                "Das Overlay erscheint, sobald Audio läuft. Ziehen = verschieben, antippen = Kurve ein-/ausklappen, × = schließen.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Deutsche Notennamen (H statt B)", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = MicSettings.germanNames,
+                    onCheckedChange = {
+                        MicSettings.germanNames = it
+                        AudioService.instance?.updateOverlay()
+                    }
+                )
             }
         }
 
