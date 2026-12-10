@@ -58,10 +58,12 @@ class AudioService : Service() {
         MicSettings.sampleRate, MicSettings.usbBufferMs, MicSettings.usbBlockMs
     )
 
+    private var ticks = 0
+
     private fun showInfo() {
         baseInfo = NativeEngine.info()
-        EngineState.info = if (inputReconnects + fullRestarts == 0) baseInfo
-        else "$baseInfo · Eingang neu verbunden: ${inputReconnects + fullRestarts}×"
+        val reconnect = if (inputReconnects + fullRestarts == 0) "" else " · Eingang neu verbunden: ${inputReconnects + fullRestarts}×"
+        EngineState.info = "$baseInfo$reconnect\n${NativeEngine.stats()}"
     }
 
     /**
@@ -108,6 +110,7 @@ class AudioService : Service() {
                 }
                 showInfo()
             }
+            if (++ticks % 5 == 0) showInfo()        // Aussetzer-Zähler jede Sekunde aktualisieren
             handler.postDelayed(this, 200)
         }
     }

@@ -52,6 +52,12 @@ struct Engine {
     int outCh = 2;
     std::atomic<int> drain{0};
     int64_t maxBacklog = 2048;
+    // FIFO für den Android-Eingang (nur Audio-Thread, außer wenn der Eingang abgekoppelt ist)
+    std::vector<float> fifo;
+    int fifoFill = 0;
+    bool inPrimed = false;
+    int64_t inTarget = 2048;                   // Ziel-Füllstand in Frames
+    std::atomic<int> underruns{0};             // Puffer-Unterläufe (hörbare Lücken)
     std::atomic<bool> disconnected{false};
     std::atomic<bool> running{false};
     std::atomic<bool> inputError{false};       // Fehler-Callback des Eingangs
@@ -96,7 +102,7 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
                     avail = e->usbTarget;
                 }
                 if (avail >= n) { e->usb.read(buf, n); got = n; }
-                else e->usbPrimed = false;                    // Interface hinkt hinterher: neu füllen
+                else { e->usbPrimed = false; e->underruns.fetch_add(1, std::memory_order_relaxed); }  // neu füllen
             }
             bool live = false;
             for (int i = 0, m = got * inCh; i < m; i++) if (buf[i] != 0.0f) { live = true; break; }
@@ -117,13 +123,45 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
         in = nullptr;                           // diesen Block ohne Eingang verarbeiten
     }
 
+    // Android-Eingang: alles Verfügbare in einen Zwischenpuffer (FIFO) holen und daraus mit
+    // festem Ziel-Füllstand lesen. Ein- und Ausgang arbeiten oft mit unterschiedlichen
+    // Blockgrößen (z. B. 1024 vs. 960) – ohne Puffer entstehen dabei Lücken (Knackser).
+    if (in) {
+        const int fifoCap = (int)(e->fifo.size() / (size_t)std::max(inCh, 1));
+        for (int guard = 0; guard < 32; guard++) {
+            int space = fifoCap - e->fifoFill;
+            if (space < kChunk) break;
+            int got = AAudioStream_read(in, buf, kChunk, 0);
+            if (got <= 0) break;
+            memcpy(&e->fifo[(size_t)e->fifoFill * inCh], buf, sizeof(float) * (size_t)got * inCh);
+            e->fifoFill += got;
+            if (got < kChunk) break;
+        }
+        // Eingang läuft voraus (getrennte Uhren): auf Ziel-Füllstand kürzen
+        if (e->fifoFill > e->inTarget + 2LL * numFrames + e->inBurst) {
+            const int drop = e->fifoFill - (int)e->inTarget;
+            memmove(e->fifo.data(), &e->fifo[(size_t)drop * inCh], sizeof(float) * (size_t)(e->fifoFill - drop) * inCh);
+            e->fifoFill -= drop;
+        }
+        if (!e->inPrimed && e->fifoFill >= e->inTarget) e->inPrimed = true;
+    }
+
     int done = 0;
+    int fifoPos = 0;
     while (done < numFrames) {
         int n = std::min(numFrames - done, kChunk);
         int got = 0;
         if (in) {
-            got = AAudioStream_read(in, buf, n, 0);
-            if (got < 0) got = 0;
+            if (e->inPrimed) {
+                if (e->fifoFill - fifoPos >= n) {
+                    memcpy(buf, &e->fifo[(size_t)fifoPos * inCh], sizeof(float) * (size_t)n * inCh);
+                    fifoPos += n;
+                    got = n;
+                } else {
+                    e->inPrimed = false;                        // Unterlauf: neu füllen
+                    e->underruns.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             // Ein echtes Interface rauscht immer minimal: exakt 0.0 heißt, dass der
             // Eingang hängt oder vom System stummgeschaltet wurde.
             bool live = false;
@@ -135,20 +173,9 @@ aaudio_data_callback_result_t onAudio(AAudioStream*, void* user, void* audioData
         e->proc.process(buf, inCh, out + done * outCh, outCh, n);   // Hall/Echo klingen weiter aus
         done += n;
     }
-
-    // Ein- und Ausgabegerät haben getrennte Taktgeber: läuft der Eingang voraus,
-    // überschüssige Frames verwerfen, damit die Latenz nicht anwächst.
-    if (in) {
-        int64_t backlog = AAudioStream_getFramesWritten(in) - AAudioStream_getFramesRead(in);
-        if (backlog > e->maxBacklog) {
-            int64_t drop = backlog - numFrames;
-            while (drop > 0) {
-                int n = (int)std::min<int64_t>(drop, kChunk);
-                int got = AAudioStream_read(in, buf, n, 0);
-                if (got <= 0) break;
-                drop -= got;
-            }
-        }
+    if (fifoPos > 0) {
+        memmove(e->fifo.data(), &e->fifo[(size_t)fifoPos * inCh], sizeof(float) * (size_t)(e->fifoFill - fifoPos) * inCh);
+        e->fifoFill -= fifoPos;
     }
     e->cbBusy.store(0);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -255,11 +282,23 @@ void updateInfo(Engine& e) {
                  e.sampleRate, e.inCh.load(), e.usbTarget * ms, e.cfg.usbBlockMs, e.outBurst * ms,
                  e.cfg.lowLatency ? "" : " · normale Latenz");
     } else {
-        snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Puffer %d/%d Frames%s",
-                 e.sampleRate, e.inCh.load(), e.inBurst, e.outBurst,
+        snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Eingangspuffer %.1f ms · Blöcke %d/%d%s",
+                 e.sampleRate, e.inCh.load(), e.inTarget * ms, e.inBurst, e.outBurst,
                  e.cfg.lowLatency ? "" : " · normale Latenz");
     }
     e.info = txt;
+}
+
+// FIFO des Android-Eingangs zurücksetzen (nur bei abgekoppeltem Eingang aufrufen)
+void resetFifo(Engine& e) {
+    e.fifo.assign((size_t)16384 * kMaxIn, 0.0f);
+    e.fifoFill = 0;
+    e.inPrimed = false;
+    const int64_t autoTarget = (int64_t)e.inBurst + e.outBurst;
+    e.inTarget = e.cfg.usbBufferMs > 0
+        ? std::max<int64_t>((int64_t)e.cfg.usbBufferMs * e.sampleRate / 1000, e.inBurst)
+        : autoTarget;
+    e.inTarget = std::min<int64_t>(e.inTarget, 12000);
 }
 
 // USB-Aufnahme mit der Abtastrate des Ausgangs starten und für den Callback freigeben
@@ -279,7 +318,7 @@ int startUsbLocked(Engine& e) {
     if (e.cfg.usbBufferMs > 0)
         e.usbTarget = std::max<int64_t>((int64_t)e.cfg.usbBufferMs * e.sampleRate / 1000, minTarget);
     else
-        e.usbTarget = std::max<int64_t>(2LL * e.outBurst, 2LL * e.usb.framesPerUrb()) + e.usb.framesPerUrb();
+        e.usbTarget = (int64_t)e.outBurst + 4LL * e.usb.framesPerUrb();   // USB liefert gleichmäßig in kleinen Blöcken
     e.usbPrimed = false;
     e.usbLive.store(true);
     return 0;
@@ -306,6 +345,7 @@ int restartInputLocked(Engine& e) {
     e.inBurst = AAudioStream_getFramesPerBurst(s);
     e.inCh.store(std::min(AAudioStream_getChannelCount(s), kMaxIn));
     e.drain.store(4);
+    resetFifo(e);
     e.inLive.store(s);
     LOGI("Eingang neu gestartet");
     return 0;
@@ -317,6 +357,7 @@ int startLocked(Engine& e, const OpenCfg& cfg) {
     e.disconnected.store(false);
     e.inputError.store(false);
     e.stallFrames.store(0);
+    e.underruns.store(0);
     aaudio_result_t r;
 
     // ---- Ausgang ----
@@ -343,7 +384,10 @@ int startLocked(Engine& e, const OpenCfg& cfg) {
     e.sampleRate = AAudioStream_getSampleRate(e.out);
     e.outBurst = AAudioStream_getFramesPerBurst(e.out);
     e.outCh = AAudioStream_getChannelCount(e.out);
-    AAudioStream_setBufferSizeInFrames(e.out, e.outBurst * (cfg.lowLatency ? 2 : 4));
+    // Nur im schnellen Pfad verkleinern; im normalen Pfad (z. B. vom Gerät verweigert)
+    // bleibt die Standardgröße, sonst gibt es Aussetzer am Ausgang.
+    if (AAudioStream_getPerformanceMode(e.out) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY)
+        AAudioStream_setBufferSizeInFrames(e.out, e.outBurst * (cfg.lowLatency ? 2 : 4));
     LOGI("Ausgang geöffnet: Gerät %d, %d Hz, %d Kanäle", AAudioStream_getDeviceId(e.out),
          e.sampleRate, e.outCh);
 
@@ -370,6 +414,7 @@ int startLocked(Engine& e, const OpenCfg& cfg) {
         e.inBurst = AAudioStream_getFramesPerBurst(e.in);
         e.maxBacklog = std::max<int64_t>(e.sampleRate / 50, 4LL * std::max(e.inBurst, e.outBurst));
         e.drain.store(20);
+        resetFifo(e);
         r = AAudioStream_requestStart(e.in);
         if (r != AAUDIO_OK) return fail(e, "Start Eingang", r);
         e.inLive.store(e.in);
@@ -425,6 +470,18 @@ Java_de_essound_goldkehle_NativeEngine_usbDetach(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> g(gEngine.lock);
     stopLocked(gEngine);
     gEngine.usb.detach();
+}
+
+// Aussetzer-Zähler: Puffer-Unterläufe (App) und XRuns von Ein-/Ausgang (Android)
+JNIEXPORT jstring JNICALL
+Java_de_essound_goldkehle_NativeEngine_stats(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> g(gEngine.lock);
+    char t[120];
+    int xo = gEngine.out ? AAudioStream_getXRunCount(gEngine.out) : 0;
+    int xi = gEngine.in ? AAudioStream_getXRunCount(gEngine.in) : 0;
+    snprintf(t, sizeof(t), "Aussetzer: Puffer %d · Ausgang %d · Eingang %d",
+             gEngine.underruns.load(), std::max(xo, 0), std::max(xi, 0));
+    return env->NewStringUTF(t);
 }
 
 JNIEXPORT jstring JNICALL

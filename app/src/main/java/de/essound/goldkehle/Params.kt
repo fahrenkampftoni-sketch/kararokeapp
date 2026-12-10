@@ -22,6 +22,7 @@ object NativeEngine {
     external fun usbAttach(fd: Int, descriptors: ByteArray): Int
     external fun usbDetach()
     external fun usbDescribe(): String
+    external fun stats(): String
     external fun stop()
     external fun setParam(id: Int, value: Float)
     external fun readMeters(out: FloatArray)

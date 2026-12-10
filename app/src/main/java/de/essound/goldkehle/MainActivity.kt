@@ -298,7 +298,7 @@ private fun App() {
                 Text(
                     status,
                     style = MaterialTheme.typography.bodySmall,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     color = if (EngineState.message != null) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.onSurfaceVariant
@@ -540,7 +540,7 @@ private fun App() {
                                 var buf by remember { mutableStateOf(MicSettings.usbBufferMs.toFloat()) }
                                 Column {
                                     Row {
-                                        Text("USB-Puffer", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                        Text("Eingangspuffer", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                         Text(
                                             if (buf.toInt() == 0) "Automatisch" else "${buf.toInt()} ms",
                                             style = MaterialTheme.typography.bodyMedium
@@ -552,7 +552,7 @@ private fun App() {
                                         onValueChangeFinished = {
                                             MicSettings.usbBufferMs = buf.toInt()
                                             MicSettings.save(ctx)
-                                            if (running && usbDirect) startNow()
+                                            if (running) startNow()
                                         },
                                         valueRange = 0f..60f,
                                         steps = 59
@@ -568,8 +568,9 @@ private fun App() {
                                     if (running && usbDirect) startNow()
                                 }
                                 Hint(
-                                    "Gilt für „USB direkt“. Kleiner = weniger Verzögerung, größer = stabiler. " +
-                                        "Knackt es, Puffer erhöhen (z. B. 20–30 ms) oder Block auf 4 ms stellen."
+                                    "Eingangspuffer gilt für beide Wege, der Übertragungsblock nur für „USB direkt“. " +
+                                        "Kleiner = weniger Verzögerung, größer = stabiler. Knackt es: Puffer schrittweise erhöhen " +
+                                        "(10, 20, 30 ms) und oben in der Statuszeile die Aussetzer beobachten."
                                 )
                             }
                             Section("Diagnose") {
@@ -641,7 +642,7 @@ private fun appVersion(ctx: Context): String = try {
 private fun saveDiagnose(ctx: Context, inputs: List<Dev>, outputs: List<Dev>): String? = try {
     val sb = StringBuilder()
     sb.appendLine("Goldkehle ${appVersion(ctx)} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
-    sb.appendLine("Läuft: ${EngineState.running} · ${NativeEngine.info()}")
+    sb.appendLine("Läuft: ${EngineState.running} · ${NativeEngine.info()} · ${NativeEngine.stats()}")
     sb.appendLine("Meldung: ${EngineState.message ?: "-"}")
     sb.appendLine("USB direkt: ${MicSettings.usbDirect} · gewählt: ${UsbDirect.find(ctx)?.let { UsbDirect.label(it) } ?: "-"} · ${NativeEngine.usbDescribe()}")
     val um = ctx.getSystemService(Context.USB_SERVICE) as android.hardware.usb.UsbManager
