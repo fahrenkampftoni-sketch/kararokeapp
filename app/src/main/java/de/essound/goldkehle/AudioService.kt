@@ -54,7 +54,8 @@ class AudioService : Service() {
 
     private fun startEngine(inId: Int, outId: Int): Int = NativeEngine.start(
         inId, outId, startCh, android.os.Build.VERSION.SDK_INT,
-        MicSettings.inputPreset, MicSettings.lowLatency
+        MicSettings.inputPreset, MicSettings.lowLatency,
+        MicSettings.sampleRate, MicSettings.usbBufferMs, MicSettings.usbBlockMs
     )
 
     private fun showInfo() {

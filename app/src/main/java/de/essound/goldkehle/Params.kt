@@ -14,7 +14,8 @@ object NativeEngine {
 
     external fun start(
         inputDeviceId: Int, outputDeviceId: Int, inputChannels: Int, sdkInt: Int,
-        inputPreset: Int, lowLatency: Boolean
+        inputPreset: Int, lowLatency: Boolean,
+        sampleRate: Int, usbBufferMs: Int, usbBlockMs: Int
     ): Int
 
     external fun restartInput(): Int
@@ -93,6 +94,15 @@ object MicSettings {
     /** USB-Interface mit eigenem Treiber ansprechen (an Android vorbei) */
     var usbDirect by mutableStateOf(false)
 
+    /** Abtastrate in Hz, 0 = automatisch (wie das Ausgabegerät) */
+    var sampleRate by mutableStateOf(48000)
+
+    /** Ziel-Puffer des USB-Treibers in ms, 0 = automatisch */
+    var usbBufferMs by mutableStateOf(0)
+
+    /** Dauer einer USB-Übertragung in ms (1, 2, 4, 8) */
+    var usbBlockMs by mutableStateOf(2)
+
     operator fun get(p: P): Float = values[p.ordinal]
 
     fun set(p: P, v: Float) {
@@ -113,6 +123,9 @@ object MicSettings {
         lowLatency = sp.getBoolean("lowLatency", true)
         only2ch = sp.getBoolean("only2ch", false)
         usbDirect = sp.getBoolean("usbDirect", false)
+        sampleRate = sp.getInt("sampleRate", 48000)
+        usbBufferMs = sp.getInt("usbBufferMs", 0)
+        usbBlockMs = sp.getInt("usbBlockMs", 2)
     }
 
     fun save(ctx: Context) {
@@ -124,6 +137,9 @@ object MicSettings {
         e.putBoolean("lowLatency", lowLatency)
         e.putBoolean("only2ch", only2ch)
         e.putBoolean("usbDirect", usbDirect)
+        e.putInt("sampleRate", sampleRate)
+        e.putInt("usbBufferMs", usbBufferMs)
+        e.putInt("usbBlockMs", usbBlockMs)
         e.apply()
     }
 

@@ -69,6 +69,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -526,6 +527,52 @@ private fun App() {
                                     })
                                 }
                             }
+                            Section("Audio-Treiber") {
+                                OptionPicker(
+                                    "Abtastrate",
+                                    listOf(0 to "Automatisch", 44100 to "44,1 kHz", 48000 to "48 kHz", 96000 to "96 kHz"),
+                                    MicSettings.sampleRate
+                                ) {
+                                    MicSettings.sampleRate = it
+                                    MicSettings.save(ctx)
+                                    if (running) startNow()
+                                }
+                                Hint("48 kHz ist für Interface und Dune meist die beste Wahl. Andere Werte rechnet Android ggf. um.")
+                                var buf by remember { mutableStateOf(MicSettings.usbBufferMs.toFloat()) }
+                                Column {
+                                    Row {
+                                        Text("USB-Puffer", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                        Text(
+                                            if (buf.toInt() == 0) "Automatisch" else "${buf.toInt()} ms",
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                    }
+                                    Slider(
+                                        value = buf,
+                                        onValueChange = { buf = it.roundToInt().toFloat() },
+                                        onValueChangeFinished = {
+                                            MicSettings.usbBufferMs = buf.toInt()
+                                            MicSettings.save(ctx)
+                                            if (running && usbDirect) startNow()
+                                        },
+                                        valueRange = 0f..60f,
+                                        steps = 59
+                                    )
+                                }
+                                OptionPicker(
+                                    "USB-Übertragungsblock",
+                                    listOf(1 to "1 ms", 2 to "2 ms", 4 to "4 ms", 8 to "8 ms"),
+                                    MicSettings.usbBlockMs
+                                ) {
+                                    MicSettings.usbBlockMs = it
+                                    MicSettings.save(ctx)
+                                    if (running && usbDirect) startNow()
+                                }
+                                Hint(
+                                    "Gilt für „USB direkt“. Kleiner = weniger Verzögerung, größer = stabiler. " +
+                                        "Knackt es, Puffer erhöhen (z. B. 20–30 ms) oder Block auf 4 ms stellen."
+                                )
+                            }
                             Section("Diagnose") {
                                 Hint("Speichert Status und Protokoll in eine Datei, die du mir schicken kannst.")
                                 OutlinedButton(onClick = {
@@ -607,7 +654,8 @@ private fun saveDiagnose(ctx: Context, inputs: List<Dev>, outputs: List<Dev>): S
     sb.appendLine("Ausgänge (Android): " + outputs.joinToString { "${it.label} #${it.id}" })
     sb.appendLine("Overlay erlaubt: ${Settings.canDrawOverlays(ctx)}")
     sb.appendLine("Einstellungen: " + P.entries.joinToString { "${it.name}=${MicSettings[it]}" })
-    sb.appendLine("Modus=${MicSettings.inputPreset} niedrigeLatenz=${MicSettings.lowLatency} nur2=${MicSettings.only2ch}")
+    sb.appendLine("Modus=${MicSettings.inputPreset} niedrigeLatenz=${MicSettings.lowLatency} nur2=${MicSettings.only2ch} " +
+        "Abtastrate=${MicSettings.sampleRate} usbPuffer=${MicSettings.usbBufferMs}ms usbBlock=${MicSettings.usbBlockMs}ms")
     sb.appendLine()
     sb.appendLine("---- Protokoll ----")
     val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-t", "3000"))
@@ -659,6 +707,23 @@ private val presetOptions = listOf(
     10 to "Gesang (ab Android 10)",
     0 to "Ohne Vorgabe",
 )
+
+@Composable
+private fun OptionPicker(title: String, options: List<Pair<Int, String>>, value: Int, onSelect: (Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val label = options.firstOrNull { it.first == value }?.second ?: value.toString()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Box {
+            OutlinedButton(onClick = { expanded = true }) { Text(label) }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                options.forEach { (v, l) ->
+                    DropdownMenuItem(text = { Text(l) }, onClick = { expanded = false; onSelect(v) })
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun PresetPicker(value: Int, onSelect: (Int) -> Unit) {

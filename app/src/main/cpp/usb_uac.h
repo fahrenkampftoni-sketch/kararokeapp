@@ -228,7 +228,8 @@ public:
         fd_ = -1;
     }
 
-    bool start(int rate, std::string& err) {
+    // blockMs: Dauer einer USB-Übertragung (1..8 ms)
+    bool start(int rate, int blockMs, std::string& err) {
         stop();
         if (fd_ < 0) { err = "USB-Gerät nicht verbunden"; return false; }
         error.store(false);
@@ -252,10 +253,11 @@ public:
         }
         if (!info_.uac2) setRateUac1(rate);
 
-        // Pakete je URB: ca. 2 ms
+        // Pakete je URB: blockMs Millisekunden
+        blockMs = std::min(std::max(blockMs, 1), 8);
         int pktPerMs = speedHigh_ ? std::max(1, 8 >> std::min(alt_.interval - 1, 3)) : 1;
-        packets_ = pktPerMs * 2;
-        framesPerUrb_ = rate / 1000 * 2;
+        packets_ = pktPerMs * blockMs;
+        framesPerUrb_ = rate / 1000 * blockMs;
         const size_t bufLen = (size_t)alt_.maxPacket * packets_;
         tmp_.assign((size_t)alt_.maxPacket / std::max(1, alt_.subslot * alt_.channels) * useCh_ + 64, 0.0f);
 
@@ -287,7 +289,7 @@ public:
             return false;
         }
         threadStarted_ = true;
-        UAC_LOGI("USB-Aufnahme läuft: %d Hz, %d Pakete/URB", rate, packets_);
+        UAC_LOGI("USB-Aufnahme läuft: %d Hz, %d ms je Übertragung (%d Pakete)", rate, blockMs, packets_);
         return true;
     }
 

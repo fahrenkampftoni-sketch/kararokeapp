@@ -35,6 +35,9 @@ struct OpenCfg {
     int inDevice = 0, outDevice = 0, inChannels = 2, sdk = 28;
     int preset = -1;        // -1 = automatisch, 0 = ohne Vorgabe, sonst AAudio-Preset
     bool lowLatency = true;
+    int sampleRate = 0;     // 0 = automatisch (wie das Ausgabegerät), sonst fest
+    int usbBufferMs = 0;    // 0 = automatisch, sonst Ziel-Puffer des USB-Treibers in ms
+    int usbBlockMs = 2;     // Dauer einer USB-Übertragung in ms
 };
 
 struct Engine {
@@ -243,11 +246,17 @@ aaudio_result_t openInput(Engine& e, AAudioStream** stream) {
 }
 
 void updateInfo(Engine& e) {
-    char txt[200];
-    snprintf(txt, sizeof(txt), "%d Hz · %s: %d Kanäle · Puffer %d/%d Frames%s",
-             e.sampleRate, e.cfg.inDevice == kUsbDirect ? "USB direkt" : "Eingang",
-             e.inCh.load(), e.inBurst, e.outBurst,
-             e.cfg.lowLatency ? "" : " · normale Latenz");
+    char txt[240];
+    const double ms = 1000.0 / std::max(e.sampleRate, 1);
+    if (e.cfg.inDevice == kUsbDirect) {
+        snprintf(txt, sizeof(txt), "%d Hz · USB direkt: %d Kanäle · USB-Puffer %.1f ms (Block %d ms) · Ausgang %.1f ms%s",
+                 e.sampleRate, e.inCh.load(), e.usbTarget * ms, e.cfg.usbBlockMs, e.outBurst * ms,
+                 e.cfg.lowLatency ? "" : " · normale Latenz");
+    } else {
+        snprintf(txt, sizeof(txt), "%d Hz · Eingang: %d Kanäle · Puffer %d/%d Frames%s",
+                 e.sampleRate, e.inCh.load(), e.inBurst, e.outBurst,
+                 e.cfg.lowLatency ? "" : " · normale Latenz");
+    }
     e.info = txt;
 }
 
@@ -256,7 +265,7 @@ int startUsbLocked(Engine& e) {
     std::string err;
     e.inputError.store(false);
     e.stallFrames.store(0);
-    if (!e.usb.start(e.sampleRate, err)) {
+    if (!e.usb.start(e.sampleRate, e.cfg.usbBlockMs, err)) {
         e.info = "USB-Treiber: " + err;
         LOGE("%s", e.info.c_str());
         return -1;
@@ -264,7 +273,11 @@ int startUsbLocked(Engine& e) {
     e.usb.error.store(false);
     e.inCh.store(e.usb.channels());
     e.inBurst = e.usb.framesPerUrb();
-    e.usbTarget = std::max<int64_t>(2LL * e.outBurst, 2LL * e.usb.framesPerUrb()) + e.usb.framesPerUrb();
+    const int64_t minTarget = (int64_t)e.usb.framesPerUrb() + 32;
+    if (e.cfg.usbBufferMs > 0)
+        e.usbTarget = std::max<int64_t>((int64_t)e.cfg.usbBufferMs * e.sampleRate / 1000, minTarget);
+    else
+        e.usbTarget = std::max<int64_t>(2LL * e.outBurst, 2LL * e.usb.framesPerUrb()) + e.usb.framesPerUrb();
     e.usbPrimed = false;
     e.usbLive.store(true);
     return 0;
@@ -314,6 +327,7 @@ int startLocked(Engine& e, const OpenCfg& cfg) {
     AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
     AAudioStreamBuilder_setChannelCount(b, 2);
+    if (cfg.sampleRate > 0) AAudioStreamBuilder_setSampleRate(b, cfg.sampleRate);
     AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
     if (cfg.outDevice > 0) AAudioStreamBuilder_setDeviceId(b, cfg.outDevice);
     AAudioStreamBuilder_setDataCallback(b, onAudio, &e);
@@ -373,11 +387,13 @@ extern "C" {
 
 JNIEXPORT jint JNICALL
 Java_de_essound_goldkehle_NativeEngine_start(JNIEnv*, jobject, jint inDev, jint outDev, jint inCh,
-                                             jint sdk, jint preset, jboolean lowLatency) {
+                                             jint sdk, jint preset, jboolean lowLatency,
+                                             jint sampleRate, jint usbBufferMs, jint usbBlockMs) {
     std::lock_guard<std::mutex> g(gEngine.lock);
     OpenCfg c;
     c.inDevice = inDev; c.outDevice = outDev; c.inChannels = inCh; c.sdk = sdk;
     c.preset = preset; c.lowLatency = lowLatency == JNI_TRUE;
+    c.sampleRate = sampleRate; c.usbBufferMs = usbBufferMs; c.usbBlockMs = usbBlockMs;
     return startLocked(gEngine, c);
 }
 
