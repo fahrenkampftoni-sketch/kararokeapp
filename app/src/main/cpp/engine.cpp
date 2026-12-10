@@ -201,8 +201,10 @@ int fail(Engine& e, const char* what, aaudio_result_t r) {
 aaudio_result_t openInput(Engine& e, AAudioStream** stream) {
     const OpenCfg& c = e.cfg;
     int preset = c.preset;
+    // Android 9: GENERIC statt VOICE_RECOGNITION – auf TV-Boxen leitet VOICE_RECOGNITION
+    // den Eingang sonst auf das Mikrofon der Fernbedienung um.
     if (preset < 0) preset = c.sdk >= 29 ? AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE
-                                         : AAUDIO_INPUT_PRESET_VOICE_RECOGNITION;
+                                         : AAUDIO_INPUT_PRESET_GENERIC;
     const int presets[2] = {preset, 0};
     const int want = std::min(std::max(c.inChannels, 1), kMaxIn);
     const int chTry[3] = {want, 2, 1};
@@ -470,12 +472,12 @@ Java_de_essound_goldkehle_NativeEngine_readPitch(JNIEnv*, jobject) {
     return gEngine.proc.readPitch();
 }
 
-// 0 = Eingang ok, 1 = seit über 0,3 s exakt kein Signal (hängt/stummgeschaltet), 2 = Eingang-Fehler
+// 0 = Eingang ok, 1 = seit über 1 s exakt kein Signal (hängt/stummgeschaltet), 2 = Eingang-Fehler
 JNIEXPORT jint JNICALL
 Java_de_essound_goldkehle_NativeEngine_inputState(JNIEnv*, jobject) {
     if (!gEngine.running.load()) return 0;
     if (gEngine.inputError.load() || gEngine.usb.error.load()) return 2;
-    if (gEngine.stallFrames.load() > (int64_t)gEngine.sampleRate * 3 / 10) return 1;
+    if (gEngine.stallFrames.load() > (int64_t)gEngine.sampleRate) return 1;
     return 0;
 }
 

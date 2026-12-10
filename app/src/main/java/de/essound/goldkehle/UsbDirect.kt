@@ -45,8 +45,27 @@ object UsbDirect {
             }
     }
 
-    fun find(ctx: Context): UsbDevice? =
-        manager(ctx).deviceList.values.firstOrNull { isAudioCapture(it) }
+    fun key(d: UsbDevice): String = String.format("%04x:%04x", d.vendorId, d.productId)
+
+    /**
+     * Eingebaute USB-Audiochips des Geräts selbst (z. B. der XMOS-Wandler des Dune, der die
+     * Cinch/XLR-Ausgänge speist) dürfen nie automatisch übernommen werden – sonst verstummen
+     * die Ausgänge des Players.
+     */
+    fun isLikelyInternal(d: UsbDevice): Boolean =
+        d.vendorId == 0x20b1 || (d.productName ?: "").contains("xCORE", ignoreCase = true)
+
+    /** Alle USB-Geräte mit Audio-Aufnahme, externe Interfaces zuerst */
+    fun candidates(ctx: Context): List<UsbDevice> =
+        manager(ctx).deviceList.values.filter { isAudioCapture(it) }.sortedBy { isLikelyInternal(it) }
+
+    /** Gewähltes Gerät, sonst das erste externe Interface. Interne Chips nur, wenn ausdrücklich gewählt. */
+    fun find(ctx: Context): UsbDevice? {
+        val list = candidates(ctx)
+        val wanted = MicSettings.usbDeviceKey
+        if (wanted.isNotEmpty()) list.firstOrNull { key(it) == wanted }?.let { return it }
+        return list.firstOrNull { !isLikelyInternal(it) }
+    }
 
     fun label(d: UsbDevice): String =
         listOfNotNull(d.manufacturerName, d.productName).joinToString(" ").ifBlank { d.deviceName }

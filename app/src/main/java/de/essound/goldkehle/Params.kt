@@ -94,6 +94,9 @@ object MicSettings {
     /** USB-Interface mit eigenem Treiber ansprechen (an Android vorbei) */
     var usbDirect by mutableStateOf(false)
 
+    /** Für "USB direkt" gewähltes Gerät als "vid:pid" (leer = automatisch) */
+    var usbDeviceKey by mutableStateOf("")
+
     /** Abtastrate in Hz, 0 = automatisch (wie das Ausgabegerät) */
     var sampleRate by mutableStateOf(48000)
 
@@ -124,6 +127,7 @@ object MicSettings {
         only2ch = sp.getBoolean("only2ch", false)
         usbDirect = sp.getBoolean("usbDirect", false)
         sampleRate = sp.getInt("sampleRate", 48000)
+        usbDeviceKey = sp.getString("usbDeviceKey", "") ?: ""
         usbBufferMs = sp.getInt("usbBufferMs", 0)
         usbBlockMs = sp.getInt("usbBlockMs", 2)
     }
@@ -138,6 +142,7 @@ object MicSettings {
         e.putBoolean("only2ch", only2ch)
         e.putBoolean("usbDirect", usbDirect)
         e.putInt("sampleRate", sampleRate)
+        e.putString("usbDeviceKey", usbDeviceKey)
         e.putInt("usbBufferMs", usbBufferMs)
         e.putInt("usbBlockMs", usbBlockMs)
         e.apply()

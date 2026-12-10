@@ -476,8 +476,7 @@ private fun App() {
                                     })
                                 }
                                 if (usbDirect) {
-                                    val name = UsbDirect.openName ?: UsbDirect.find(ctx)?.let { UsbDirect.label(it) }
-                                    Text("Interface: " + (name ?: "keines gefunden"), style = MaterialTheme.typography.bodyMedium)
+                                    UsbDevicePicker(running) { startNow() }
                                 } else {
                                     DevicePicker("Eingabegerät", inputs, inId) {
                                         inSel = it
@@ -644,7 +643,7 @@ private fun saveDiagnose(ctx: Context, inputs: List<Dev>, outputs: List<Dev>): S
     sb.appendLine("Goldkehle ${appVersion(ctx)} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
     sb.appendLine("Läuft: ${EngineState.running} · ${NativeEngine.info()}")
     sb.appendLine("Meldung: ${EngineState.message ?: "-"}")
-    sb.appendLine("USB direkt: ${MicSettings.usbDirect} · ${NativeEngine.usbDescribe()}")
+    sb.appendLine("USB direkt: ${MicSettings.usbDirect} · gewählt: ${UsbDirect.find(ctx)?.let { UsbDirect.label(it) } ?: "-"} · ${NativeEngine.usbDescribe()}")
     val um = ctx.getSystemService(Context.USB_SERVICE) as android.hardware.usb.UsbManager
     um.deviceList.values.forEach { d ->
         val ids = String.format("VID %04x PID %04x", d.vendorId, d.productId)
@@ -707,6 +706,40 @@ private val presetOptions = listOf(
     10 to "Gesang (ab Android 10)",
     0 to "Ohne Vorgabe",
 )
+
+/** Auswahl des USB-Interface für den eigenen Treiber */
+@Composable
+private fun UsbDevicePicker(running: Boolean, restart: () -> Unit) {
+    val ctx = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    val list = UsbDirect.candidates(ctx)
+    val current = UsbDirect.find(ctx)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Interface", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Box {
+            OutlinedButton(onClick = { expanded = true }) {
+                Text(current?.let { UsbDirect.label(it) } ?: "keines gefunden", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                list.forEach { d ->
+                    val internal = UsbDirect.isLikelyInternal(d)
+                    DropdownMenuItem(
+                        text = { Text(UsbDirect.label(d) + if (internal) " (im Gerät eingebaut – nicht empfohlen)" else "") },
+                        onClick = {
+                            expanded = false
+                            MicSettings.usbDeviceKey = UsbDirect.key(d)
+                            MicSettings.save(ctx)
+                            if (running) restart()
+                        }
+                    )
+                }
+            }
+        }
+    }
+    if (current != null && UsbDirect.isLikelyInternal(current)) {
+        Hint("Achtung: Das ist der eingebaute Audiochip des Players. Übernimmt Goldkehle ihn, verstummen dessen Ausgänge.", error = true)
+    }
+}
 
 @Composable
 private fun OptionPicker(title: String, options: List<Pair<Int, String>>, value: Int, onSelect: (Int) -> Unit) {
