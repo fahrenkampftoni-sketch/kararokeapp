@@ -100,6 +100,18 @@ int main() {
           for (int o = 0; o < N; o += 256) r.process(&in[o * 4], 4, &out[2*o], 2, std::min(256, N - o));
           CHECK(std::fabs(a - 0.1768) < 0.003 && b < 1e-6 && out[2*(N-1)] == 0 && m3 > 0.24f && m1 == 0,
                 "Kanalzuordnung: Eingang 3 -> %.4f, Eingang 1+2 -> %.6f, Kanalpegel 3 = %.2f", a, b, m3); }
+        { // Kein Verbiegen unterhalb −1 dBFS (früher Soft-Clip ab −3 dBFS)
+          Processor p; allOff(p); p.prepare(sr);
+          int N = (int)(sr * 0.5f); std::vector<float> in(N * 2, 0.f), out(N * 2);
+          for (int i = 0; i < N; i++) in[2*i] = 0.85f * std::sin(2 * M_PI * 440 * i / sr);
+          for (int o = 0; o < N; o += 256) p.process(&in[2*o], 2, &out[2*o], 2, std::min(256, N - o));
+          float err = 0; for (int i = N / 2; i < N; i++) err = std::max(err, std::fabs(out[2*i] - in[2*i]));
+          CHECK(err < 0.002f, "Sinus 0,85 unverzerrt (max. Abweichung %.4f)", err);
+          for (int i = 0; i < N; i++) in[2*i] = 2.0f * std::sin(2 * M_PI * 440 * i / sr);
+          Processor q; allOff(q); q.prepare(sr);
+          for (int o = 0; o < N; o += 256) q.process(&in[2*o], 2, &out[2*o], 2, std::min(256, N - o));
+          float mx = 0; for (int i = N / 2; i < N; i++) mx = std::max(mx, std::fabs(out[2*i]));
+          CHECK(mx <= 0.9f && mx > 0.85f, "Limiter: +6 dBFS Eingang -> Spitze %.3f", mx); }
         { Processor p; p.setParam(P_MUTE, 1); p.prepare(sr);
           float r = rmsSine(p, 500, 0.5f, sr); CHECK(r < 1e-4f, "Mute -> Stille (rms %.6f)", r); }
         { Processor p; p.setParam(P_DELAY_ON, 1); p.prepare(sr);

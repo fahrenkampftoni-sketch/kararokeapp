@@ -235,6 +235,14 @@ private fun App() {
         }
     }
 
+    // Automatisch starten, wenn gewünscht (Overlay erscheint dann von selbst)
+    LaunchedEffect(Unit) {
+        if (MicSettings.autoStart && !EngineState.running && hasMicPermission(ctx)) {
+            delay(300)
+            startNow()
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
@@ -573,6 +581,23 @@ private fun App() {
                                         "(10, 20, 30 ms) und oben in der Statuszeile die Aussetzer beobachten."
                                 )
                             }
+                            Section("Start") {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Beim Öffnen der App automatisch starten", modifier = Modifier.weight(1f))
+                                    Switch(checked = MicSettings.autoStart, onCheckedChange = {
+                                        MicSettings.autoStart = it
+                                        MicSettings.save(ctx)
+                                    })
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Beim Einschalten des Geräts starten", modifier = Modifier.weight(1f))
+                                    Switch(checked = MicSettings.bootStart, onCheckedChange = {
+                                        MicSettings.bootStart = it
+                                        MicSettings.save(ctx)
+                                    })
+                                }
+                                Hint("Mit eingeschaltetem Overlay erscheint die Tonhöhenanzeige dann automatisch über YouTube.")
+                            }
                             Section("Diagnose") {
                                 Hint("Speichert Status und Protokoll in eine Datei, die du mir schicken kannst.")
                                 OutlinedButton(onClick = {
@@ -619,6 +644,7 @@ private fun MicStrip(title: String, src: P, gain: P, channels: Int, meters: List
         val s = MicSettings[src].toInt()
         val lvl = if (s in 1..8) meters[s - 1] else 0f
         Meter("Pegel", levelFraction(lvl), levelColor(lvl))
+        if (lvl >= 0.98f) Hint("Eingang übersteuert – Gain am Interface zurückdrehen.", error = true)
         ParamSlider("Gain", gain, "dB", 1)
     }
 }

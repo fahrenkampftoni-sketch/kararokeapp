@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace kdsp {
@@ -51,6 +52,26 @@ static const float kDefaults[P_COUNT] = {
     0, 0, 0};
 
 inline float dbToLin(float db) { return std::pow(10.0f, db * 0.05f); }
+
+// Schnelle Näherungen für den Kompressor (Fehler < 0,01 dB), spart viel Rechenzeit
+inline float fastLog2(float x) {
+    uint32_t i; std::memcpy(&i, &x, 4);
+    uint32_t m = (i & 0x007FFFFFu) | 0x3f000000u;
+    float mf; std::memcpy(&mf, &m, 4);
+    float y = (float)i * 1.1920928955078125e-7f;
+    return y - 124.22551499f - 1.498030302f * mf - 1.72587999f / (0.3520887068f + mf);
+}
+inline float fastPow2(float p) {
+    float offset = p < 0 ? 1.0f : 0.0f;
+    float clipp = p < -126.0f ? -126.0f : p;
+    int w = (int)clipp;
+    float z = clipp - (float)w + offset;
+    uint32_t i = (uint32_t)((float)(1 << 23) * (clipp + 121.2740575f + 27.7280233f / (4.84252568f - z) - 1.49012907f * z));
+    float f; std::memcpy(&f, &i, 4);
+    return f;
+}
+inline float fastLinToDb(float x) { return 6.0205999f * fastLog2(x); }
+inline float fastDbToLin(float db) { return fastPow2(db * 0.16609640f); }
 
 struct Biquad {
     float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
@@ -105,7 +126,7 @@ struct Compressor {
     }
     inline float process(float x) {
         const float W = 6.0f;
-        float xdb = 20.0f * std::log10(std::max(std::fabs(x), 1e-6f));
+        float xdb = fastLinToDb(std::max(std::fabs(x), 1e-6f));
         float over = xdb - thresh;
         float slope = 1.0f / std::max(1.0f, ratio) - 1.0f;
         float gr;
@@ -114,7 +135,7 @@ struct Compressor {
         else gr = slope * over;
         float c = gr < env ? attCoef : relCoef;
         env = c * env + (1.0f - c) * gr;
-        return x * dbToLin(env + makeup);
+        return x * fastDbToLin(env + makeup);
     }
 };
 
@@ -266,10 +287,11 @@ inline float detectPitch(const float* x, int n, float sr, float fmin = 65.0f, fl
     return (f >= fmin * 0.9f && f <= fmax * 1.1f) ? f : 0.0f;
 }
 
+// Letzte Sicherung gegen digitales Clipping (greift dank Limiter praktisch nie)
 inline float softClip(float x) {
     float a = std::fabs(x);
-    if (a <= 0.7f) return x;
-    float y = 0.7f + 0.3f * std::tanh((a - 0.7f) / 0.3f);
+    if (a <= 0.95f) return x;
+    float y = 0.95f + 0.05f * std::tanh((a - 0.95f) / 0.05f);
     return x < 0 ? -y : y;
 }
 
@@ -299,6 +321,8 @@ public:
         k = 1.0f - std::exp(-1.0f / (0.01f * sr));
         for (int i = 0; i < P_COUNT; i++) cache[i] = NAN;   // erzwingt Neuberechnung
         g1 = g2 = master = dSend = dMix = rSend = rMix = 0;
+        limGain = 1.0f;
+        limRel = 1.0f - std::exp(-1.0f / (0.08f * sr));
     }
 
     // in: interleaved (inCh Kanäle), out: interleaved (outCh Kanäle)
@@ -360,8 +384,15 @@ public:
                 tonePhase += toneInc;
                 if (tonePhase > 2.0 * M_PI) tonePhase -= 2.0 * M_PI;
             }
-            float l = softClip((x + d + wl * rMix) * master + t);
-            float r = softClip((x + d + wr * rMix) * master + t);
+            float l = (x + d + wl * rMix) * master + t;
+            float r = (x + d + wr * rMix) * master + t;
+            // Limiter (−1 dBFS, Stereo gekoppelt): sofortiger Einsatz, weiches Loslassen
+            const float pk = std::max(std::fabs(l), std::fabs(r));
+            const float want = pk > kLimCeil ? kLimCeil / pk : 1.0f;
+            if (want < limGain) limGain = want;
+            else limGain += limRel * (want - limGain);
+            l = softClip(l * limGain);
+            r = softClip(r * limGain);
             pkOut = std::max(pkOut, std::max(std::fabs(l), std::fabs(r)));
 
             float* o = out + i * outCh;
@@ -396,6 +427,8 @@ private:
     Delay delay;
     Reverb reverb;
     float g1 = 0, g2 = 0, master = 0, dSend = 0, dMix = 0, rSend = 0, rMix = 0, tone = 0;
+    static constexpr float kLimCeil = 0.891f;   // −1 dBFS
+    float limGain = 1.0f, limRel = 0.0003f;
     double tonePhase = 0;
 
     static bool changed(float a, float b) { return !(a == b); }   // true auch bei NaN

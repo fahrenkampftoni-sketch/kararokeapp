@@ -95,6 +95,12 @@ object MicSettings {
     /** USB-Interface mit eigenem Treiber ansprechen (an Android vorbei) */
     var usbDirect by mutableStateOf(false)
 
+    /** Audio automatisch starten, wenn die App geöffnet wird */
+    var autoStart by mutableStateOf(false)
+
+    /** Audio beim Einschalten des Geräts starten */
+    var bootStart by mutableStateOf(false)
+
     /** Für "USB direkt" gewähltes Gerät als "vid:pid" (leer = automatisch) */
     var usbDeviceKey by mutableStateOf("")
 
@@ -129,6 +135,8 @@ object MicSettings {
         usbDirect = sp.getBoolean("usbDirect", false)
         sampleRate = sp.getInt("sampleRate", 48000)
         usbDeviceKey = sp.getString("usbDeviceKey", "") ?: ""
+        autoStart = sp.getBoolean("autoStart", false)
+        bootStart = sp.getBoolean("bootStart", false)
         usbBufferMs = sp.getInt("usbBufferMs", 0)
         usbBlockMs = sp.getInt("usbBlockMs", 2)
     }
@@ -144,6 +152,8 @@ object MicSettings {
         e.putBoolean("usbDirect", usbDirect)
         e.putInt("sampleRate", sampleRate)
         e.putString("usbDeviceKey", usbDeviceKey)
+        e.putBoolean("autoStart", autoStart)
+        e.putBoolean("bootStart", bootStart)
         e.putInt("usbBufferMs", usbBufferMs)
         e.putInt("usbBlockMs", usbBlockMs)
         e.apply()
